@@ -271,11 +271,21 @@ def register_workspace_tools(
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return f"[COMMAND_TIMEOUT] Killed after {timeout_sec:.1f}s: {command}"
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+            except asyncio.TimeoutError:
+                proc.kill()
+                try:
+                    await asyncio.wait_for(proc.communicate(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    await proc.wait()
+                return f"[COMMAND_TIMEOUT] Killed after {timeout_sec:.1f}s: {command}"
+        finally:
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                transport.close()
+            # Yield one loop tick so Windows ProactorEventLoop finishes pipe cleanup before loop shutdown.
+            await asyncio.sleep(0)
 
         stdout_s = stdout_b.decode("utf-8", errors="replace").strip()
         stderr_s = stderr_b.decode("utf-8", errors="replace").strip()
