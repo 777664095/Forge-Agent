@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from openai import AsyncOpenAI
+from rich.console import Console
+from rich.panel import Panel
+from rich.syntax import Syntax
+from rich.table import Table
+
+from .config import get_settings, setup_logging
+from .events import (
+    ApprovalDecision,
+    ApprovalRequestEvent,
+    DoneEvent,
+    ErrorEvent,
+    TextDeltaEvent,
+    ToolEndEvent,
+    ToolStartEvent,
+)
+from .runtime import AgentRuntime
+from .storage import SQLiteStorage
+from .tools import ToolRegistry, register_workspace_tools
+
+console = Console()
+
+
+async def _terminal_approval_prompt(
+    req: ApprovalRequestEvent, *, auto_approve: bool = False
+) -> ApprovalDecision:
+    if req.tool_name == "edit_file" and req.preview.startswith("---"):
+        body = Syntax(req.preview, "diff", theme="monokai", word_wrap=True)
+    else:
+        body = req.preview or "(empty)"
+
+    console.print()
+    console.print(
+        Panel(
+            body,
+            title=f"[bold yellow]Approval Required | {req.summary}[/bold yellow]",
+            border_style="yellow",
+        )
+    )
+
+    if auto_approve:
+        console.print("[dim]auto-approved[/dim]")
+        return ApprovalDecision(approved=True)
+
+    raw = await asyncio.to_thread(input, "Approve? [y/n or feedback]: ")
+    choice = raw.strip()
+    if choice.lower() in ("y", "yes", ""):
+        return ApprovalDecision(approved=True)
+    if choice.lower() in ("n", "no"):
+        return ApprovalDecision(approved=False, feedback="Rejected by user")
+    return ApprovalDecision(approved=False, feedback=choice)
+
+
+def _print_banner(workspace: Path, model: str, session_id: str, tools: list[str]) -> None:
+    info = (
+        f"[bold cyan]workspace[/bold cyan]: {workspace}\n"
+        f"[bold cyan]model[/bold cyan]    : {model}\n"
+        f"[bold cyan]session[/bold cyan]  : {session_id}\n"
+        f"[bold cyan]tools[/bold cyan]    : {', '.join(tools)}\n"
+        "[dim]commands : /new  /sessions  /tools  /exit[/dim]"
+    )
+    console.print(Panel(info, title="[bold green]forge-agent[/bold green]", border_style="green"))
+
+
+async def _run_repl(args: argparse.Namespace) -> None:
+    settings = get_settings()
+    setup_logging(settings.log_level)
+
+    api_key = settings.api_key.get_secret_value().strip()
+    if not api_key or "your-api-key" in api_key:
+        console.print("[bold red]Missing FORGE_API_KEY. Copy .env.example to .env and configure it.[/bold red]")
+        sys.exit(1)
+
+    workspace = settings.resolved_workspace_root(args.workspace)
+    db_path = settings.resolved_db_path(workspace)
+    model = args.model or settings.model
+
+    storage = SQLiteStorage(db_path)
+    await storage.initialize()
+
+    registry = ToolRegistry()
+    register_workspace_tools(registry, workspace, max_output_chars=settings.max_output_chars)
+
+    client = AsyncOpenAI(api_key=api_key, base_url=settings.base_url)
+    runtime = AgentRuntime(
+        client=client,
+        model=model,
+        storage=storage,
+        registry=registry,
+        workspace_root=workspace,
+        max_steps=settings.max_steps,
+        tool_timeout_seconds=settings.tool_timeout_seconds,
+    )
+
+    try:
+        if args.session:
+            sess = await storage.get_session(args.session)
+            if sess is None:
+                sess = await storage.create_session(workspace, session_id=args.session)
+        else:
+            sess = await storage.create_session(workspace, title=workspace.name)
+
+        session_id = sess.id
+        _print_banner(workspace, model, session_id, registry.list_names())
+
+        while True:
+            try:
+                user_text = (await asyncio.to_thread(input, "\n> ")).strip()
+            except (EOFError, KeyboardInterrupt):
+                console.print()
+                break
+
+            if not user_text:
+                continue
+            if user_text in ("/exit", "/quit"):
+                break
+            if user_text == "/new":
+                sess = await storage.create_session(workspace, title=workspace.name)
+                session_id = sess.id
+                console.print(f"[green]Switched to session {session_id}[/green]")
+                continue
+            if user_text == "/sessions":
+                sessions = await storage.list_sessions(limit=15)
+                tbl = Table(title="Sessions")
+                tbl.add_column("ID", style="cyan")
+                tbl.add_column("Title")
+                tbl.add_column("Updated", style="dim")
+                for s in sessions:
+                    tbl.add_row(s.id, s.title, s.updated_at)
+                console.print(tbl)
+                continue
+            if user_text == "/tools":
+                records = await storage.list_tool_executions(session_id)
+                tbl = Table(title=f"Tool Calls ({session_id})")
+                tbl.add_column("Tool", style="cyan")
+                tbl.add_column("Status")
+                tbl.add_column("ms", justify="right")
+                tbl.add_column("Args")
+                for r in records:
+                    tbl.add_row(r.tool_name, r.status, str(r.duration_ms), r.args_json[:80])
+                console.print(tbl)
+                continue
+
+            in_text_stream = False
+            try:
+                async for event in runtime.run_turn(
+                    session_id,
+                    user_text,
+                    approval_handler=lambda req: _terminal_approval_prompt(
+                        req, auto_approve=args.auto_approve
+                    ),
+                ):
+                    if isinstance(event, TextDeltaEvent):
+                        console.print(event.delta, end="", markup=False, highlight=False)
+                        in_text_stream = True
+                    elif isinstance(event, ToolStartEvent):
+                        if in_text_stream:
+                            console.print()
+                            in_text_stream = False
+                        args_brief = json.dumps(event.arguments, ensure_ascii=False)[:140]
+                        console.print(f"  [cyan][step {event.step}] {event.tool_name}[/cyan] [dim]{args_brief}[/dim]")
+                    elif isinstance(event, ApprovalRequestEvent):
+                        pass
+                    elif isinstance(event, ToolEndEvent):
+                        preview = event.output_preview.replace("\n", " ")[:120]
+                        console.print(
+                            f"  [dim]-> {event.tool_name} [{event.status}, {event.duration_ms}ms]: {preview}[/dim]"
+                        )
+                    elif isinstance(event, DoneEvent):
+                        if in_text_stream:
+                            console.print()
+                        console.print(
+                            f"[dim]steps={event.total_steps} tokens={event.prompt_tokens}/{event.completion_tokens}[/dim]"
+                        )
+                    elif isinstance(event, ErrorEvent):
+                        console.print(f"\n[bold red]error: {event.message}[/bold red]")
+            except KeyboardInterrupt:
+                console.print("\n[yellow]interrupted[/yellow]")
+    finally:
+        await client.close()
+        await storage.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="forge-agent interactive CLI")
+    parser.add_argument("-w", "--workspace", default=None, help="Workspace directory path")
+    parser.add_argument("-s", "--session", default=None, help="Resume an existing session id")
+    parser.add_argument("-m", "--model", default=None, help="Override model name")
+    parser.add_argument("--auto-approve", action="store_true", help="Auto-approve mutating tools")
+    asyncio.run(_run_repl(parser.parse_args()))
+
+
+if __name__ == "__main__":
+    main()

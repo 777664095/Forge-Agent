@@ -1,0 +1,440 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import time
+import uuid
+from collections import Counter, deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, AsyncIterator, Awaitable, Callable
+
+from openai import AsyncOpenAI
+
+from .events import (
+    AgentEvent,
+    ApprovalDecision,
+    ApprovalRequestEvent,
+    DoneEvent,
+    ErrorEvent,
+    TextDeltaEvent,
+    ToolEndEvent,
+    ToolStartEvent,
+)
+from .storage import SQLiteStorage
+from .tools.registry import PermissionLevel, ToolRegistry
+
+logger = logging.getLogger(__name__)
+
+ApprovalHandler = Callable[[ApprovalRequestEvent], Awaitable[ApprovalDecision]]
+
+CORE_SYSTEM_PROMPT = """You are Forge Agent, a local software engineering assistant operating inside a workspace directory.
+
+Guidelines:
+1. Verify before editing: use `grep_search` and `read_file` to inspect actual files and line numbers before making claims or edits.
+2. Minimal targeted edits: pass a unique `old_text` block to `edit_file` rather than rewriting entire files.
+3. Verify changes: run tests or scripts via `run_command` when applicable, inspect stderr on failure, and iterate.
+4. Respect approvals: if a user rejects an action with feedback, adjust your plan immediately instead of repeating the rejected call.
+5. Be concise: summarize modified files, line ranges, and verification results.
+"""
+
+
+@dataclass
+class _StreamToolCallBuffer:
+    call_id: str = ""
+    name: str = ""
+    arg_chunks: list[str] = field(default_factory=list)
+
+    def to_openai_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.call_id or f"call_{uuid.uuid4().hex[:10]}",
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "arguments": "".join(self.arg_chunks) or "{}",
+            },
+        }
+
+
+class _LoopDetector:
+    def __init__(self, window: int = 8, block_at: int = 3) -> None:
+        self._recent: deque[str] = deque(maxlen=window)
+        self._block_at = block_at
+
+    def check(self, tool_name: str, raw_args: str) -> tuple[int, str | None]:
+        try:
+            canonical = json.dumps(
+                json.loads(raw_args or "{}"),
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+        except json.JSONDecodeError:
+            canonical = (raw_args or "").strip()
+
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+        fp = f"{tool_name}:{digest}"
+        self._recent.append(fp)
+        count = Counter(self._recent)[fp]
+
+        if count >= self._block_at:
+            return (
+                count,
+                f"[LOOP_BLOCKED] Repeated identical call to `{tool_name}` ({count}x). "
+                "Change arguments, try another approach, or answer with gathered evidence.",
+            )
+        if count == 2:
+            return (
+                count,
+                f"\n\n[LOOP_WARNING] Second identical call to `{tool_name}`; next repeat will be blocked.",
+            )
+        return count, None
+
+
+async def _default_deny_approval(req: ApprovalRequestEvent) -> ApprovalDecision:
+    return ApprovalDecision(approved=False, feedback="No approval handler configured.")
+
+
+class AgentRuntime:
+    def __init__(
+        self,
+        *,
+        client: AsyncOpenAI,
+        model: str,
+        storage: SQLiteStorage,
+        registry: ToolRegistry,
+        workspace_root: Path,
+        max_steps: int = 12,
+        tool_timeout_seconds: float = 20.0,
+    ) -> None:
+        self.client = client
+        self.model = model
+        self.storage = storage
+        self.registry = registry
+        self.workspace_root = workspace_root.resolve()
+        self.max_steps = max_steps
+        self.tool_timeout_seconds = tool_timeout_seconds
+
+    def _build_system_prompt(self) -> str:
+        return (
+            f"{CORE_SYSTEM_PROMPT}\n"
+            f"Workspace root: `{self.workspace_root}`\n"
+            f"Available tools: {', '.join(self.registry.list_names())}"
+        )
+
+    async def run_turn(
+        self,
+        session_id: str,
+        user_input: str,
+        *,
+        approval_handler: ApprovalHandler | None = None,
+        on_approval_request: Callable[[ApprovalRequestEvent], Awaitable[None]] | None = None,
+    ) -> AsyncIterator[AgentEvent]:
+        handler = approval_handler or _default_deny_approval
+        loop_detector = _LoopDetector()
+
+        await self.storage.append_message(session_id, "user", user_input)
+        history = await self.storage.load_openai_messages(session_id)
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self._build_system_prompt()},
+            *history,
+        ]
+
+        tool_schemas = self.registry.openai_schemas
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        final_text = ""
+
+        for step in range(1, self.max_steps + 1):
+            is_last_step = step == self.max_steps
+            # Keep `tools` unchanged on the final step to preserve prefix KV cache.
+            tool_choice = "none" if is_last_step else "auto"
+
+            request_messages = messages
+            if is_last_step:
+                request_messages = [
+                    *messages,
+                    {
+                        "role": "user",
+                        "content": (
+                            "[Step limit reached] Tool calls are disabled for this turn. "
+                            "Provide the best summary based on information collected so far."
+                        ),
+                    },
+                ]
+
+            content_parts: list[str] = []
+            tool_buffers: dict[int, _StreamToolCallBuffer] = {}
+            step_prompt_tokens = 0
+            step_completion_tokens = 0
+
+            try:
+                stream = await self.client.chat.completions.create(
+                    model=self.model,
+                    messages=request_messages,  # type: ignore[arg-type]
+                    tools=tool_schemas if tool_schemas else None,  # type: ignore[arg-type]
+                    tool_choice=tool_choice if tool_schemas else None,  # type: ignore[arg-type]
+                    stream=True,
+                    stream_options={"include_usage": True},
+                )
+                async for chunk in stream:
+                    if getattr(chunk, "usage", None) is not None:
+                        step_prompt_tokens = chunk.usage.prompt_tokens or 0
+                        step_completion_tokens = chunk.usage.completion_tokens or 0
+
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta
+
+                    if getattr(delta, "content", None):
+                        content_parts.append(delta.content)
+                        yield TextDeltaEvent(delta=delta.content)
+
+                    if getattr(delta, "tool_calls", None):
+                        for tc_delta in delta.tool_calls:
+                            buf = tool_buffers.setdefault(tc_delta.index, _StreamToolCallBuffer())
+                            if tc_delta.id:
+                                buf.call_id = tc_delta.id
+                            if tc_delta.function:
+                                if tc_delta.function.name:
+                                    buf.name += tc_delta.function.name
+                                if tc_delta.function.arguments:
+                                    buf.arg_chunks.append(tc_delta.function.arguments)
+            except asyncio.CancelledError:
+                logger.info("session=%s cancelled at step=%d", session_id, step)
+                raise
+            except Exception as exc:
+                logger.error("LLM request failed at step=%d: %s", step, exc, exc_info=True)
+                yield ErrorEvent(message=f"LLM request failed ({type(exc).__name__}): {exc}")
+                return
+
+            total_prompt_tokens += step_prompt_tokens
+            total_completion_tokens += step_completion_tokens
+
+            assistant_text = "".join(content_parts)
+            ordered_tool_calls = [
+                tool_buffers[idx].to_openai_dict() for idx in sorted(tool_buffers.keys())
+            ]
+
+            usage_dict = (
+                {
+                    "prompt_tokens": step_prompt_tokens,
+                    "completion_tokens": step_completion_tokens,
+                }
+                if (step_prompt_tokens or step_completion_tokens)
+                else None
+            )
+            assistant_msg: dict[str, Any] = {"role": "assistant", "content": assistant_text}
+            if ordered_tool_calls:
+                assistant_msg["tool_calls"] = ordered_tool_calls
+
+            messages.append(assistant_msg)
+            await self.storage.append_message(
+                session_id,
+                "assistant",
+                assistant_text,
+                tool_calls=ordered_tool_calls or None,
+                token_usage=usage_dict,
+            )
+
+            if not ordered_tool_calls:
+                final_text = assistant_text
+                yield DoneEvent(
+                    session_id=session_id,
+                    total_steps=step,
+                    prompt_tokens=total_prompt_tokens,
+                    completion_tokens=total_completion_tokens,
+                    final_text=final_text,
+                )
+                return
+
+            can_parallel = len(ordered_tool_calls) > 1 and all(
+                (t := self.registry.get(tc["function"]["name"])) is not None
+                and t.permission == PermissionLevel.READ_ONLY
+                for tc in ordered_tool_calls
+            )
+
+            if can_parallel:
+                prepared: list[tuple[dict[str, Any], dict[str, Any] | None, str | None, str | None]] = []
+                for tc in ordered_tool_calls:
+                    t_name = tc["function"]["name"]
+                    raw_args = tc["function"]["arguments"]
+                    parsed_args, val_err = self.registry.validate_raw_arguments(t_name, raw_args)
+                    loop_cnt, loop_msg = loop_detector.check(t_name, raw_args)
+                    yield ToolStartEvent(
+                        step=step,
+                        tool_call_id=tc["id"],
+                        tool_name=t_name,
+                        arguments=parsed_args or {},
+                    )
+                    prepared.append(
+                        (tc, parsed_args, val_err, loop_msg if loop_cnt >= 2 else None)
+                    )
+
+                async def _exec_readonly(
+                    item: tuple[dict[str, Any], dict[str, Any] | None, str | None, str | None]
+                ) -> tuple[str, str, dict[str, Any], str, int, str]:
+                    tc, parsed_args, val_err, loop_note = item
+                    t_call_id = tc["id"]
+                    t_name = tc["function"]["name"]
+                    t0 = time.perf_counter()
+
+                    if loop_note and loop_note.startswith("[LOOP_BLOCKED]"):
+                        status, output = "loop_blocked", loop_note
+                    elif val_err is not None or parsed_args is None:
+                        status, output = "error", val_err or "[INVALID_ARGUMENTS]"
+                    else:
+                        status, output = await self.registry.execute_validated(
+                            t_name, parsed_args, timeout_seconds=self.tool_timeout_seconds
+                        )
+                        if loop_note:
+                            output = output + loop_note
+
+                    dur_ms = int((time.perf_counter() - t0) * 1000)
+                    return t_call_id, t_name, parsed_args or {}, status, dur_ms, output
+
+                batch_results = await asyncio.gather(*(_exec_readonly(it) for it in prepared))
+                for t_call_id, t_name, parsed_args, status, dur_ms, output in batch_results:
+                    await self._persist_tool_result(
+                        session_id=session_id,
+                        messages=messages,
+                        tool_call_id=t_call_id,
+                        tool_name=t_name,
+                        arguments=parsed_args,
+                        status=status,
+                        duration_ms=dur_ms,
+                        output=output,
+                    )
+                    yield ToolEndEvent(
+                        tool_call_id=t_call_id,
+                        tool_name=t_name,
+                        status=status,  # type: ignore[arg-type]
+                        duration_ms=dur_ms,
+                        output_preview=output[:600],
+                    )
+            else:
+                for tc in ordered_tool_calls:
+                    t_call_id = tc["id"]
+                    t_name = tc["function"]["name"]
+                    raw_args = tc["function"]["arguments"]
+                    t0 = time.perf_counter()
+
+                    parsed_args, val_err = self.registry.validate_raw_arguments(t_name, raw_args)
+                    loop_cnt, loop_note = loop_detector.check(t_name, raw_args)
+
+                    yield ToolStartEvent(
+                        step=step,
+                        tool_call_id=t_call_id,
+                        tool_name=t_name,
+                        arguments=parsed_args or {},
+                    )
+
+                    if loop_cnt >= 3 and loop_note:
+                        status, output = "loop_blocked", loop_note
+                    elif val_err is not None or parsed_args is None:
+                        status, output = "error", val_err or "[INVALID_ARGUMENTS]"
+                    else:
+                        tool_meta = self.registry.get(t_name)
+                        approved = True
+                        reject_feedback = ""
+
+                        if (
+                            tool_meta is not None
+                            and tool_meta.permission == PermissionLevel.REQUIRE_APPROVAL
+                        ):
+                            summary, preview = self.registry.build_approval_preview(
+                                t_name, parsed_args
+                            )
+                            approval_req = ApprovalRequestEvent(
+                                approval_id=f"apr_{uuid.uuid4().hex[:10]}",
+                                tool_call_id=t_call_id,
+                                tool_name=t_name,
+                                summary=summary,
+                                preview=preview,
+                            )
+                            yield approval_req
+                            if on_approval_request is not None:
+                                await on_approval_request(approval_req)
+                            decision = await handler(approval_req)
+                            approved = decision.approved
+                            reject_feedback = decision.feedback.strip()
+
+                        if not approved:
+                            status = "rejected"
+                            reason = reject_feedback or "Rejected by user"
+                            output = (
+                                f"[APPROVAL_REJECTED] `{t_name}` rejected. Feedback: {reason}. "
+                                "Adjust your plan accordingly and do not repeat this request."
+                            )
+                        else:
+                            status, output = await self.registry.execute_validated(
+                                t_name,
+                                parsed_args,
+                                timeout_seconds=self.tool_timeout_seconds,
+                            )
+                            if loop_cnt == 2 and loop_note:
+                                output = output + loop_note
+
+                    dur_ms = int((time.perf_counter() - t0) * 1000)
+                    await self._persist_tool_result(
+                        session_id=session_id,
+                        messages=messages,
+                        tool_call_id=t_call_id,
+                        tool_name=t_name,
+                        arguments=parsed_args or {},
+                        status=status,
+                        duration_ms=dur_ms,
+                        output=output,
+                    )
+                    yield ToolEndEvent(
+                        tool_call_id=t_call_id,
+                        tool_name=t_name,
+                        status=status,  # type: ignore[arg-type]
+                        duration_ms=dur_ms,
+                        output_preview=output[:600],
+                    )
+
+        yield DoneEvent(
+            session_id=session_id,
+            total_steps=self.max_steps,
+            prompt_tokens=total_prompt_tokens,
+            completion_tokens=total_completion_tokens,
+            final_text=final_text,
+        )
+
+    async def _persist_tool_result(
+        self,
+        *,
+        session_id: str,
+        messages: list[dict[str, Any]],
+        tool_call_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        status: str,
+        duration_ms: int,
+        output: str,
+    ) -> None:
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": tool_call_id,
+                "content": output,
+            }
+        )
+        await self.storage.append_message(
+            session_id,
+            "tool",
+            output,
+            tool_call_id=tool_call_id,
+        )
+        await self.storage.record_tool_execution(
+            session_id=session_id,
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            arguments=arguments,
+            status=status,
+            duration_ms=duration_ms,
+            output_preview=output,
+        )

@@ -1,0 +1,75 @@
+# forge-agent
+
+[English](./README.md) | 中文
+
+一个基于 Python、`aiosqlite`、`FastAPI` 和 `Rich` 构建的轻量级本地编码 Agent 工作空间。
+
+## 概述
+
+`forge-agent` 在指定本地目录内运行异步工具调用循环，提供会话持久化、工具参数强校验以及针对修改类操作的人工审批机制。
+
+核心模块：
+- **运行时引擎**（`runtime.py`）：兼容 OpenAI 协议的流式 ReAct 循环，支持分片 `tool_calls` 拼装、只读工具并发执行、重复调用死循环拦截以及步数上限收敛。
+- **工具注册表**（`tools/registry.py`）：基于 Pydantic v2 从 Python 类型注解自动导出 JSON Schema，执行严格参数校验（`extra="forbid"`），并将校验错误信息格式化回传给模型。
+- **工作区工具**（`tools/workspace.py`）：提供 `read_file`、`grep_search`、`edit_file`（唯一匹配局部替换与 Unified Diff 预览）和 `run_command`（带超时控制的子进程执行），所有路径操作严格限定在工作区根目录内。
+- **持久化存储**（`storage.py`）：基于单文件 SQLite（WAL 模式）保存会话、带 `parent_id` 的消息链以及工具执行记录。
+- **交互入口**（`cli.py`、`server.py`）：提供终端交互 REPL 和 FastAPI SSE 服务（`/api/v1/sessions/{id}/chat/stream` + `/api/v1/approvals/{id}`）。
+
+## 环境准备
+
+需要 Python 3.10+ 与 [`uv`](https://docs.astral.sh/uv/)。
+
+```bash
+uv sync
+cp .env.example .env
+```
+
+在 `.env` 中填入 `FORGE_API_KEY`、`FORGE_BASE_URL` 与 `FORGE_MODEL`（兼容 OpenAI、DeepSeek、通义千问 DashScope 或任意 OpenAI 协议接口）。
+
+## 使用方式
+
+### 交互式终端
+
+```bash
+uv run forge --workspace /path/to/repo
+```
+
+终端内置命令：`/new`、`/sessions`、`/tools`、`/exit`。
+
+### HTTP / SSE 服务
+
+```bash
+uv run forge-server
+```
+
+主要接口：
+- `GET /api/v1/health`
+- `POST /api/v1/sessions`
+- `GET /api/v1/sessions`
+- `GET /api/v1/sessions/{session_id}/messages`
+- `GET /api/v1/sessions/{session_id}/tools`
+- `POST /api/v1/sessions/{session_id}/chat/stream`
+- `POST /api/v1/approvals/{approval_id}`
+
+## 测试
+
+```bash
+uv run pytest -v
+```
+
+全部测试在本地运行，不依赖外部模型 API。
+
+## 目录结构
+
+```text
+src/forge_agent/
+├── config.py           # 环境变量配置
+├── events.py           # CLI 与 SSE 共用的事件类型定义
+├── storage.py          # 异步 SQLite 持久化
+├── runtime.py          # 流式 ReAct 循环
+├── cli.py              # Rich 终端客户端
+├── server.py           # FastAPI SSE 服务
+└── tools/
+    ├── registry.py     # Schema 导出、参数校验与执行封装
+    └── workspace.py    # 工作区受限工具集
+```
