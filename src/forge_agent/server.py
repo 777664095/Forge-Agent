@@ -12,6 +12,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
 from .config import get_settings, setup_logging
+from .context import ContextManager
 from .events import ApprovalDecision, ApprovalRequestEvent, ErrorEvent
 from .runtime import AgentRuntime
 from .storage import SQLiteStorage
@@ -51,6 +52,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         api_key=settings.api_key.get_secret_value() or "sk-placeholder",
         base_url=settings.base_url,
     )
+    context_manager = ContextManager(
+        workspace,
+        token_budget=settings.context_token_budget,
+        trigger_ratio=settings.compact_trigger_ratio,
+        offload_threshold_chars=settings.offload_threshold_chars,
+        keep_recent_units=settings.keep_recent_units,
+    )
     runtime = AgentRuntime(
         client=client,
         model=settings.model,
@@ -59,6 +67,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         workspace_root=workspace,
         max_steps=settings.max_steps,
         tool_timeout_seconds=settings.tool_timeout_seconds,
+        context_manager=context_manager,
     )
 
     app.state.settings = settings

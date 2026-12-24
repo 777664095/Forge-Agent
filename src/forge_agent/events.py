@@ -50,6 +50,14 @@ class DoneEvent(BaseModel):
     final_text: str = ""
 
 
+class ContextCompactedEvent(BaseModel):
+    type: Literal["context_compacted"] = "context_compacted"
+    strategy: Literal["prune", "summarize"]
+    before_tokens: int
+    after_tokens: int
+    compacted_messages: int
+
+
 class ErrorEvent(BaseModel):
     type: Literal["error"] = "error"
     message: str
@@ -61,6 +69,7 @@ AgentEvent = Annotated[
         ToolStartEvent,
         ApprovalRequestEvent,
         ToolEndEvent,
+        ContextCompactedEvent,
         DoneEvent,
         ErrorEvent,
     ],

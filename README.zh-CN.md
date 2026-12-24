@@ -10,6 +10,7 @@
 
 核心模块：
 - **运行时引擎**（`runtime.py`）：兼容 OpenAI 协议的流式 ReAct 循环，支持分片 `tool_calls` 拼装、只读工具并发执行、重复调用死循环拦截以及步数上限收敛。
+- **上下文治理**（`context.py`）：支持动态校准的 Token 预算估算、超长工具输出落盘 `.forge_data/scratch/`、陈旧工具输出折叠以及按原子轮次切分的安全摘要压缩（不破坏 `tool_calls`/`tool` 配对）。
 - **工具注册表**（`tools/registry.py`）：基于 Pydantic v2 从 Python 类型注解自动导出 JSON Schema，执行严格参数校验（`extra="forbid"`），并将校验错误信息格式化回传给模型。
 - **工作区工具**（`tools/workspace.py`）：提供 `read_file`、`grep_search`、`edit_file`（唯一匹配局部替换与 Unified Diff 预览）和 `run_command`（带超时控制的子进程执行），所有路径操作严格限定在工作区根目录内。
 - **持久化存储**（`storage.py`）：基于单文件 SQLite（WAL 模式）保存会话、带 `parent_id` 的消息链以及工具执行记录。
@@ -64,6 +65,7 @@ uv run pytest -v
 ```text
 src/forge_agent/
 ├── config.py           # 环境变量配置
+├── context.py          # Token 预算、大输出落盘与安全压缩
 ├── events.py           # CLI 与 SSE 共用的事件类型定义
 ├── storage.py          # 异步 SQLite 持久化
 ├── runtime.py          # 流式 ReAct 循环

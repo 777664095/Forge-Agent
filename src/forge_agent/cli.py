@@ -13,9 +13,11 @@ from rich.syntax import Syntax
 from rich.table import Table
 
 from .config import get_settings, setup_logging
+from .context import ContextManager
 from .events import (
     ApprovalDecision,
     ApprovalRequestEvent,
+    ContextCompactedEvent,
     DoneEvent,
     ErrorEvent,
     TextDeltaEvent,
@@ -90,6 +92,13 @@ async def _run_repl(args: argparse.Namespace) -> None:
     register_workspace_tools(registry, workspace, max_output_chars=settings.max_output_chars)
 
     client = AsyncOpenAI(api_key=api_key, base_url=settings.base_url)
+    context_manager = ContextManager(
+        workspace,
+        token_budget=settings.context_token_budget,
+        trigger_ratio=settings.compact_trigger_ratio,
+        offload_threshold_chars=settings.offload_threshold_chars,
+        keep_recent_units=settings.keep_recent_units,
+    )
     runtime = AgentRuntime(
         client=client,
         model=model,
@@ -98,6 +107,7 @@ async def _run_repl(args: argparse.Namespace) -> None:
         workspace_root=workspace,
         max_steps=settings.max_steps,
         tool_timeout_seconds=settings.tool_timeout_seconds,
+        context_manager=context_manager,
     )
 
     try:
@@ -173,6 +183,11 @@ async def _run_repl(args: argparse.Namespace) -> None:
                         preview = event.output_preview.replace("\n", " ")[:120]
                         console.print(
                             f"  [dim]-> {event.tool_name} [{event.status}, {event.duration_ms}ms]: {preview}[/dim]"
+                        )
+                    elif isinstance(event, ContextCompactedEvent):
+                        console.print(
+                            f"  [dim][context {event.strategy}] {event.before_tokens} -> {event.after_tokens} tokens "
+                            f"({event.compacted_messages} msgs compacted)[/dim]"
                         )
                     elif isinstance(event, DoneEvent):
                         if in_text_stream:

@@ -13,10 +13,12 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 
 from openai import AsyncOpenAI
 
+from .context import ContextManager
 from .events import (
     AgentEvent,
     ApprovalDecision,
     ApprovalRequestEvent,
+    ContextCompactedEvent,
     DoneEvent,
     ErrorEvent,
     TextDeltaEvent,
@@ -108,6 +110,7 @@ class AgentRuntime:
         workspace_root: Path,
         max_steps: int = 12,
         tool_timeout_seconds: float = 20.0,
+        context_manager: ContextManager | None = None,
     ) -> None:
         self.client = client
         self.model = model
@@ -116,6 +119,7 @@ class AgentRuntime:
         self.workspace_root = workspace_root.resolve()
         self.max_steps = max_steps
         self.tool_timeout_seconds = tool_timeout_seconds
+        self.context_manager = context_manager or ContextManager(self.workspace_root)
 
     def _build_system_prompt(self) -> str:
         return (
@@ -148,6 +152,22 @@ class AgentRuntime:
         final_text = ""
 
         for step in range(1, self.max_steps + 1):
+            compaction = await self.context_manager.prepare_messages(
+                messages,
+                tools=tool_schemas if tool_schemas else None,
+                client=self.client,
+                model=self.model,
+            )
+            if compaction.strategy != "none":
+                messages = compaction.messages
+                yield ContextCompactedEvent(
+                    strategy=compaction.strategy,
+                    before_tokens=compaction.before_tokens,
+                    after_tokens=compaction.after_tokens,
+                    compacted_messages=compaction.compacted_messages,
+                )
+            estimated_input_tokens = compaction.after_tokens
+
             is_last_step = step == self.max_steps
             # Keep `tools` unchanged on the final step to preserve prefix KV cache.
             tool_choice = "none" if is_last_step else "auto"
@@ -212,6 +232,8 @@ class AgentRuntime:
 
             total_prompt_tokens += step_prompt_tokens
             total_completion_tokens += step_completion_tokens
+            if step_prompt_tokens > 0:
+                self.context_manager.estimator.calibrate(estimated_input_tokens, step_prompt_tokens)
 
             assistant_text = "".join(content_parts)
             ordered_tool_calls = [
@@ -297,7 +319,7 @@ class AgentRuntime:
 
                 batch_results = await asyncio.gather(*(_exec_readonly(it) for it in prepared))
                 for t_call_id, t_name, parsed_args, status, dur_ms, output in batch_results:
-                    await self._persist_tool_result(
+                    managed_output = await self._persist_tool_result(
                         session_id=session_id,
                         messages=messages,
                         tool_call_id=t_call_id,
@@ -312,7 +334,7 @@ class AgentRuntime:
                         tool_name=t_name,
                         status=status,  # type: ignore[arg-type]
                         duration_ms=dur_ms,
-                        output_preview=output[:600],
+                        output_preview=managed_output[:600],
                     )
             else:
                 for tc in ordered_tool_calls:
@@ -378,7 +400,7 @@ class AgentRuntime:
                                 output = output + loop_note
 
                     dur_ms = int((time.perf_counter() - t0) * 1000)
-                    await self._persist_tool_result(
+                    managed_output = await self._persist_tool_result(
                         session_id=session_id,
                         messages=messages,
                         tool_call_id=t_call_id,
@@ -393,7 +415,7 @@ class AgentRuntime:
                         tool_name=t_name,
                         status=status,  # type: ignore[arg-type]
                         duration_ms=dur_ms,
-                        output_preview=output[:600],
+                        output_preview=managed_output[:600],
                     )
 
         yield DoneEvent(
@@ -415,18 +437,19 @@ class AgentRuntime:
         status: str,
         duration_ms: int,
         output: str,
-    ) -> None:
+    ) -> str:
+        managed_output = self.context_manager.offload_tool_output(tool_call_id, output)
         messages.append(
             {
                 "role": "tool",
                 "tool_call_id": tool_call_id,
-                "content": output,
+                "content": managed_output,
             }
         )
         await self.storage.append_message(
             session_id,
             "tool",
-            output,
+            managed_output,
             tool_call_id=tool_call_id,
         )
         await self.storage.record_tool_execution(
@@ -436,5 +459,6 @@ class AgentRuntime:
             arguments=arguments,
             status=status,
             duration_ms=duration_ms,
-            output_preview=output,
+            output_preview=managed_output,
         )
+        return managed_output

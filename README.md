@@ -10,6 +10,7 @@ A lightweight local coding agent workspace built with Python, `aiosqlite`, `Fast
 
 Core components:
 - **Runtime** (`runtime.py`): streaming OpenAI-compatible ReAct loop with fragmented `tool_calls` assembly, concurrent read-only tool execution, repeated-call loop detection, and step-limit fallback.
+- **Context Manager** (`context.py`): calibrated token budget estimation, large tool output offloading to `.forge_data/scratch/`, stale tool output pruning, and turn-safe rolling compaction that preserves `tool_calls`/`tool` pairing.
 - **Tool Registry** (`tools/registry.py`): generates JSON Schemas from Python type annotations via Pydantic v2, validates arguments strictly (`extra="forbid"`), and formats validation errors back to the model.
 - **Workspace Tools** (`tools/workspace.py`): `read_file`, `grep_search`, `edit_file` (unique search/replace with unified diff preview), and `run_command` (subprocess with timeout), all confined to the workspace root.
 - **Storage** (`storage.py`): single-file SQLite (WAL mode) storing sessions, message chains (`parent_id`), and tool execution logs.
@@ -64,6 +65,7 @@ All tests run locally without external API calls.
 ```text
 src/forge_agent/
 ├── config.py           # Environment configuration
+├── context.py          # Token budget, output offloading, and safe compaction
 ├── events.py           # Typed event union shared by CLI and SSE
 ├── storage.py          # Async SQLite persistence
 ├── runtime.py          # Streaming ReAct loop

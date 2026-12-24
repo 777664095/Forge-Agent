@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     max_steps: int = Field(default=12, ge=1, le=50)
     tool_timeout_seconds: float = Field(default=20.0, gt=0, le=300.0)
     max_output_chars: int = Field(default=8000, ge=500, le=100000)
+    context_token_budget: int = Field(default=32000, ge=1000, le=500000)
+    compact_trigger_ratio: float = Field(default=0.75, gt=0.2, lt=0.98)
+    offload_threshold_chars: int = Field(default=4000, ge=500, le=50000)
+    keep_recent_units: int = Field(default=4, ge=1, le=20)
     log_level: str = Field(default="INFO")
 
     def resolved_workspace_root(self, override: str | Path | None = None) -> Path:
