@@ -24,6 +24,7 @@ class Settings(BaseSettings):
 
     workspace_root: str = Field(default="")
     db_path: str = Field(default=".forge_data/forge.db")
+    mcp_config_path: str = Field(default=".forge/mcp.json")
     max_steps: int = Field(default=12, ge=1, le=50)
     tool_timeout_seconds: float = Field(default=20.0, gt=0, le=300.0)
     max_output_chars: int = Field(default=8000, ge=500, le=100000)
@@ -43,6 +44,13 @@ class Settings(BaseSettings):
             base = workspace or self.resolved_workspace_root()
             candidate = (base / candidate).resolve()
         candidate.parent.mkdir(parents=True, exist_ok=True)
+        return candidate
+
+    def resolved_mcp_config_path(self, workspace: Path | None = None) -> Path:
+        candidate = Path(self.mcp_config_path).expanduser()
+        if not candidate.is_absolute():
+            base = workspace or self.resolved_workspace_root()
+            candidate = (base / candidate).resolve()
         return candidate
 
 

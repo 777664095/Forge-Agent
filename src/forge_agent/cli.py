@@ -26,7 +26,7 @@ from .events import (
 )
 from .runtime import AgentRuntime
 from .storage import SQLiteStorage
-from .tools import ToolRegistry, register_workspace_tools
+from .tools import MCPClientManager, ToolRegistry, register_workspace_tools
 
 console = Console()
 
@@ -67,7 +67,7 @@ def _print_banner(workspace: Path, model: str, session_id: str, tools: list[str]
         f"[bold cyan]model[/bold cyan]    : {model}\n"
         f"[bold cyan]session[/bold cyan]  : {session_id}\n"
         f"[bold cyan]tools[/bold cyan]    : {', '.join(tools)}\n"
-        "[dim]commands : /new  /sessions  /tools  /exit[/dim]"
+        "[dim]commands : /new  /sessions  /tools  /mcp  /exit[/dim]"
     )
     console.print(Panel(info, title="[bold green]forge-agent[/bold green]", border_style="green"))
 
@@ -90,6 +90,9 @@ async def _run_repl(args: argparse.Namespace) -> None:
 
     registry = ToolRegistry()
     register_workspace_tools(registry, workspace, max_output_chars=settings.max_output_chars)
+
+    mcp_manager = MCPClientManager(workspace)
+    await mcp_manager.load_from_config(settings.resolved_mcp_config_path(workspace), registry)
 
     client = AsyncOpenAI(api_key=api_key, base_url=settings.base_url)
     context_manager = ContextManager(
@@ -147,6 +150,19 @@ async def _run_repl(args: argparse.Namespace) -> None:
                     tbl.add_row(s.id, s.title, s.updated_at)
                 console.print(tbl)
                 continue
+            if user_text == "/mcp":
+                servers = mcp_manager.connected_servers
+                if not servers:
+                    console.print("[dim]No MCP servers connected.[/dim]")
+                    continue
+                tbl = Table(title="Connected MCP Servers")
+                tbl.add_column("Server", style="cyan")
+                tbl.add_column("Transport")
+                tbl.add_column("Tools")
+                for srv in servers:
+                    tbl.add_row(srv.name, srv.transport, ", ".join(srv.tool_names))
+                console.print(tbl)
+                continue
             if user_text == "/tools":
                 records = await storage.list_tool_executions(session_id)
                 tbl = Table(title=f"Tool Calls ({session_id})")
@@ -156,6 +172,19 @@ async def _run_repl(args: argparse.Namespace) -> None:
                 tbl.add_column("Args")
                 for r in records:
                     tbl.add_row(r.tool_name, r.status, str(r.duration_ms), r.args_json[:80])
+                console.print(tbl)
+                continue
+            if user_text == "/mcp":
+                servers = mcp_manager.connected_servers
+                if not servers:
+                    console.print("[dim]No MCP servers connected.[/dim]")
+                    continue
+                tbl = Table(title="Connected MCP Servers")
+                tbl.add_column("Server", style="cyan")
+                tbl.add_column("Transport")
+                tbl.add_column("Tools")
+                for srv in servers:
+                    tbl.add_row(srv.name, srv.transport, ", ".join(srv.tool_names))
                 console.print(tbl)
                 continue
 
@@ -200,6 +229,7 @@ async def _run_repl(args: argparse.Namespace) -> None:
             except KeyboardInterrupt:
                 console.print("\n[yellow]interrupted[/yellow]")
     finally:
+        await mcp_manager.close()
         await client.close()
         await storage.close()
 

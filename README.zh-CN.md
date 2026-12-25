@@ -13,6 +13,7 @@
 - **上下文治理**（`context.py`）：支持动态校准的 Token 预算估算、超长工具输出落盘 `.forge_data/scratch/`、陈旧工具输出折叠以及按原子轮次切分的安全摘要压缩（不破坏 `tool_calls`/`tool` 配对）。
 - **工具注册表**（`tools/registry.py`）：基于 Pydantic v2 从 Python 类型注解自动导出 JSON Schema，执行严格参数校验（`extra="forbid"`），并将校验错误信息格式化回传给模型。
 - **工作区工具**（`tools/workspace.py`）：提供 `read_file`、`grep_search`、`edit_file`（唯一匹配局部替换与 Unified Diff 预览）和 `run_command`（带超时控制的子进程执行），所有路径操作严格限定在工作区根目录内。
+- **MCP 客户端**（`tools/mcp_client.py`）：基于 JSON-RPC 2.0 原生支持 `stdio` 与 `streamable_http` 双传输协议，通过 `.forge/mcp.json` 动态发现外部工具并以命名空间注册进 `ToolRegistry`，复用统一校验与审批流。
 - **持久化存储**（`storage.py`）：基于单文件 SQLite（WAL 模式）保存会话、带 `parent_id` 的消息链以及工具执行记录。
 - **交互入口**（`cli.py`、`server.py`）：提供终端交互 REPL 和 FastAPI SSE 服务（`/api/v1/sessions/{id}/chat/stream` + `/api/v1/approvals/{id}`）。
 
@@ -35,7 +36,32 @@ cp .env.example .env
 uv run forge --workspace /path/to/repo
 ```
 
-终端内置命令：`/new`、`/sessions`、`/tools`、`/exit`。
+终端内置命令：`/new`、`/sessions`、`/tools`、`/mcp`、`/exit`。
+
+### 接入外部 MCP 服务（可选）
+
+在工作区根目录创建 `.forge/mcp.json`，即可挂载 `stdio` 或 `streamable_http` 协议的外部 MCP 服务：
+
+```json
+{
+  "servers": {
+    "local_docs": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["path/to/mcp_server.py"],
+      "permission": "auto"
+    },
+    "remote_rag": {
+      "transport": "streamable_http",
+      "url": "http://127.0.0.1:9000/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP_API_TOKEN}"
+      },
+      "permission": "read_only"
+    }
+  }
+}
+```
 
 ### HTTP / SSE 服务
 
@@ -45,6 +71,7 @@ uv run forge-server
 
 主要接口：
 - `GET /api/v1/health`
+- `GET /api/v1/mcp/servers`
 - `POST /api/v1/sessions`
 - `GET /api/v1/sessions`
 - `GET /api/v1/sessions/{session_id}/messages`
@@ -72,6 +99,7 @@ src/forge_agent/
 ├── cli.py              # Rich 终端客户端
 ├── server.py           # FastAPI SSE 服务
 └── tools/
+    ├── mcp_client.py   # MCP JSON-RPC 2.0 客户端（stdio 与 Streamable HTTP）
     ├── registry.py     # Schema 导出、参数校验与执行封装
     └── workspace.py    # 工作区受限工具集
 ```

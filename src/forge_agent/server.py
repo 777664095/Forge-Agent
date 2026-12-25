@@ -16,7 +16,7 @@ from .context import ContextManager
 from .events import ApprovalDecision, ApprovalRequestEvent, ErrorEvent
 from .runtime import AgentRuntime
 from .storage import SQLiteStorage
-from .tools import ToolRegistry, register_workspace_tools
+from .tools import MCPClientManager, ToolRegistry, register_workspace_tools
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     registry = ToolRegistry()
     register_workspace_tools(registry, workspace, max_output_chars=settings.max_output_chars)
 
+    mcp_manager = MCPClientManager(workspace)
+    await mcp_manager.load_from_config(settings.resolved_mcp_config_path(workspace), registry)
+
     client = AsyncOpenAI(
         api_key=settings.api_key.get_secret_value() or "sk-placeholder",
         base_url=settings.base_url,
@@ -74,6 +77,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.workspace = workspace
     app.state.storage = storage
     app.state.registry = registry
+    app.state.mcp_manager = mcp_manager
     app.state.client = client
     app.state.runtime = runtime
     app.state.pending_approvals: dict[str, asyncio.Future[ApprovalDecision]] = {}
@@ -86,6 +90,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             if not fut.done():
                 fut.cancel()
         app.state.pending_approvals.clear()
+        await mcp_manager.close()
         await client.close()
         await storage.close()
 
@@ -99,11 +104,22 @@ def _format_sse(event_name: str, payload_json: str) -> str:
 
 @app.get("/api/v1/health")
 async def health_check(request: Request) -> dict[str, Any]:
+    mcp_manager: MCPClientManager = request.app.state.mcp_manager
     return {
         "status": "ok",
         "workspace": str(request.app.state.workspace),
         "tools": request.app.state.registry.list_names(),
+        "mcp_servers": [s.name for s in mcp_manager.connected_servers],
     }
+
+
+@app.get("/api/v1/mcp/servers")
+async def list_mcp_servers(request: Request) -> list[dict[str, Any]]:
+    mcp_manager: MCPClientManager = request.app.state.mcp_manager
+    return [
+        {"name": s.name, "transport": s.transport, "tools": s.tool_names}
+        for s in mcp_manager.connected_servers
+    ]
 
 
 @app.post("/api/v1/sessions")

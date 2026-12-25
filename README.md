@@ -13,6 +13,7 @@ Core components:
 - **Context Manager** (`context.py`): calibrated token budget estimation, large tool output offloading to `.forge_data/scratch/`, stale tool output pruning, and turn-safe rolling compaction that preserves `tool_calls`/`tool` pairing.
 - **Tool Registry** (`tools/registry.py`): generates JSON Schemas from Python type annotations via Pydantic v2, validates arguments strictly (`extra="forbid"`), and formats validation errors back to the model.
 - **Workspace Tools** (`tools/workspace.py`): `read_file`, `grep_search`, `edit_file` (unique search/replace with unified diff preview), and `run_command` (subprocess with timeout), all confined to the workspace root.
+- **MCP Client** (`tools/mcp_client.py`): JSON-RPC 2.0 client over both `stdio` and `streamable_http` transports configured via `.forge/mcp.json`, registering discovered tools into `ToolRegistry` with namespace isolation and permission policies.
 - **Storage** (`storage.py`): single-file SQLite (WAL mode) storing sessions, message chains (`parent_id`), and tool execution logs.
 - **Interfaces** (`cli.py`, `server.py`): interactive terminal REPL and FastAPI SSE server (`/api/v1/sessions/{id}/chat/stream` + `/api/v1/approvals/{id}`).
 
@@ -35,7 +36,32 @@ Set `FORGE_API_KEY`, `FORGE_BASE_URL`, and `FORGE_MODEL` in `.env` (compatible w
 uv run forge --workspace /path/to/repo
 ```
 
-REPL commands: `/new`, `/sessions`, `/tools`, `/exit`.
+REPL commands: `/new`, `/sessions`, `/tools`, `/mcp`, `/exit`.
+
+### MCP Servers (Optional)
+
+Create `.forge/mcp.json` in your workspace to attach external MCP servers over `stdio` or `streamable_http`:
+
+```json
+{
+  "servers": {
+    "local_docs": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["path/to/mcp_server.py"],
+      "permission": "auto"
+    },
+    "remote_rag": {
+      "transport": "streamable_http",
+      "url": "http://127.0.0.1:9000/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP_API_TOKEN}"
+      },
+      "permission": "read_only"
+    }
+  }
+}
+```
 
 ### HTTP / SSE Server
 
@@ -45,6 +71,7 @@ uv run forge-server
 
 Endpoints:
 - `GET /api/v1/health`
+- `GET /api/v1/mcp/servers`
 - `POST /api/v1/sessions`
 - `GET /api/v1/sessions`
 - `GET /api/v1/sessions/{session_id}/messages`
@@ -72,6 +99,7 @@ src/forge_agent/
 ├── cli.py              # Rich terminal client
 ├── server.py           # FastAPI SSE server
 └── tools/
+    ├── mcp_client.py   # MCP JSON-RPC 2.0 client (stdio & Streamable HTTP)
     ├── registry.py     # Schema export, validation, execution wrapper
     └── workspace.py    # Sandboxed workspace tools
 ```
