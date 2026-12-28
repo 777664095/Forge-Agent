@@ -24,7 +24,9 @@ from .events import (
     ToolEndEvent,
     ToolStartEvent,
 )
+from .memory import MemoryStore, register_memory_tools
 from .runtime import AgentRuntime
+from .snapshots import SnapshotManager, rewind_session_with_snapshots
 from .storage import SQLiteStorage
 from .tools import MCPClientManager, ToolRegistry, register_workspace_tools
 
@@ -67,7 +69,7 @@ def _print_banner(workspace: Path, model: str, session_id: str, tools: list[str]
         f"[bold cyan]model[/bold cyan]    : {model}\n"
         f"[bold cyan]session[/bold cyan]  : {session_id}\n"
         f"[bold cyan]tools[/bold cyan]    : {', '.join(tools)}\n"
-        "[dim]commands : /new  /sessions  /tools  /mcp  /exit[/dim]"
+        "[dim]commands : /new  /sessions  /tools  /mcp  /memory  /checkpoints  /rewind <id>  /fork <id>  /exit[/dim]"
     )
     console.print(Panel(info, title="[bold green]forge-agent[/bold green]", border_style="green"))
 
@@ -88,8 +90,19 @@ async def _run_repl(args: argparse.Namespace) -> None:
     storage = SQLiteStorage(db_path)
     await storage.initialize()
 
+    memory_store = MemoryStore(storage.conn, workspace)
+    await memory_store.initialize()
+    snapshot_manager = SnapshotManager(storage.conn, workspace)
+    await snapshot_manager.initialize()
+
     registry = ToolRegistry()
-    register_workspace_tools(registry, workspace, max_output_chars=settings.max_output_chars)
+    register_workspace_tools(
+        registry,
+        workspace,
+        max_output_chars=settings.max_output_chars,
+        on_before_edit=snapshot_manager.capture_before_edit,
+    )
+    register_memory_tools(registry, memory_store)
 
     mcp_manager = MCPClientManager(workspace)
     await mcp_manager.load_from_config(settings.resolved_mcp_config_path(workspace), registry)
@@ -111,6 +124,7 @@ async def _run_repl(args: argparse.Namespace) -> None:
         max_steps=settings.max_steps,
         tool_timeout_seconds=settings.tool_timeout_seconds,
         context_manager=context_manager,
+        memory_store=memory_store,
     )
 
     try:
@@ -163,6 +177,57 @@ async def _run_repl(args: argparse.Namespace) -> None:
                     tbl.add_row(srv.name, srv.transport, ", ".join(srv.tool_names))
                 console.print(tbl)
                 continue
+            if user_text == "/memory" or user_text.startswith("/memory "):
+                query = user_text[len("/memory") :].strip()
+                items = await memory_store.search(query, limit=10) if query else await memory_store.list_recent(limit=10)
+                if not items:
+                    console.print("[dim]No project memories recorded yet.[/dim]")
+                    continue
+                tbl = Table(title=f"Project Memory ({query or 'recent'})")
+                tbl.add_column("Category", style="cyan")
+                tbl.add_column("Key")
+                tbl.add_column("Score", justify="right")
+                tbl.add_column("Ev", justify="right")
+                tbl.add_column("Content")
+                for m in items:
+                    tbl.add_row(m.category, m.fact_key, f"{m.score:.2f}", str(m.evidence_count), m.content[:80])
+                console.print(tbl)
+                continue
+            if user_text == "/checkpoints":
+                snap_ids = await snapshot_manager.list_snapshot_message_ids(session_id)
+                cps = await storage.list_message_checkpoints(session_id, snapshot_message_ids=snap_ids)
+                tbl = Table(title=f"Checkpoints ({session_id})")
+                tbl.add_column("Message ID", style="cyan")
+                tbl.add_column("Role")
+                tbl.add_column("Disk Snap")
+                tbl.add_column("Preview")
+                for cp in cps:
+                    tbl.add_row(cp.id, cp.role, "yes" if cp.has_file_snapshots else "", cp.content_preview)
+                console.print(tbl)
+                continue
+            if user_text.startswith("/rewind "):
+                target_id = user_text[len("/rewind ") :].strip()
+                try:
+                    res = await rewind_session_with_snapshots(storage, snapshot_manager, session_id, target_id)
+                    console.print(
+                        f"[green]Rewound to {res.target_message_id} "
+                        f"(rolled back {res.rolled_back_messages} msgs, "
+                        f"restored={res.restored_files}, deleted={res.deleted_files})[/green]"
+                    )
+                except ValueError as exc:
+                    console.print(f"[red]{exc}[/red]")
+                continue
+            if user_text.startswith("/fork "):
+                parts = user_text[len("/fork ") :].strip().split(maxsplit=1)
+                from_id = parts[0]
+                fork_title = parts[1] if len(parts) > 1 else None
+                try:
+                    forked = await storage.fork_session(session_id, from_id, title=fork_title)
+                    session_id = forked.id
+                    console.print(f"[green]Forked and switched to session {session_id} from {from_id}[/green]")
+                except ValueError as exc:
+                    console.print(f"[red]{exc}[/red]")
+                continue
             if user_text == "/tools":
                 records = await storage.list_tool_executions(session_id)
                 tbl = Table(title=f"Tool Calls ({session_id})")
@@ -186,6 +251,57 @@ async def _run_repl(args: argparse.Namespace) -> None:
                 for srv in servers:
                     tbl.add_row(srv.name, srv.transport, ", ".join(srv.tool_names))
                 console.print(tbl)
+                continue
+            if user_text == "/memory" or user_text.startswith("/memory "):
+                query = user_text[len("/memory") :].strip()
+                items = await memory_store.search(query, limit=10) if query else await memory_store.list_recent(limit=10)
+                if not items:
+                    console.print("[dim]No project memories recorded yet.[/dim]")
+                    continue
+                tbl = Table(title=f"Project Memory ({query or 'recent'})")
+                tbl.add_column("Category", style="cyan")
+                tbl.add_column("Key")
+                tbl.add_column("Score", justify="right")
+                tbl.add_column("Ev", justify="right")
+                tbl.add_column("Content")
+                for m in items:
+                    tbl.add_row(m.category, m.fact_key, f"{m.score:.2f}", str(m.evidence_count), m.content[:80])
+                console.print(tbl)
+                continue
+            if user_text == "/checkpoints":
+                snap_ids = await snapshot_manager.list_snapshot_message_ids(session_id)
+                cps = await storage.list_message_checkpoints(session_id, snapshot_message_ids=snap_ids)
+                tbl = Table(title=f"Checkpoints ({session_id})")
+                tbl.add_column("Message ID", style="cyan")
+                tbl.add_column("Role")
+                tbl.add_column("Disk Snap")
+                tbl.add_column("Preview")
+                for cp in cps:
+                    tbl.add_row(cp.id, cp.role, "yes" if cp.has_file_snapshots else "", cp.content_preview)
+                console.print(tbl)
+                continue
+            if user_text.startswith("/rewind "):
+                target_id = user_text[len("/rewind ") :].strip()
+                try:
+                    res = await rewind_session_with_snapshots(storage, snapshot_manager, session_id, target_id)
+                    console.print(
+                        f"[green]Rewound to {res.target_message_id} "
+                        f"(rolled back {res.rolled_back_messages} msgs, "
+                        f"restored={res.restored_files}, deleted={res.deleted_files})[/green]"
+                    )
+                except ValueError as exc:
+                    console.print(f"[red]{exc}[/red]")
+                continue
+            if user_text.startswith("/fork "):
+                parts = user_text[len("/fork ") :].strip().split(maxsplit=1)
+                from_id = parts[0]
+                fork_title = parts[1] if len(parts) > 1 else None
+                try:
+                    forked = await storage.fork_session(session_id, from_id, title=fork_title)
+                    session_id = forked.id
+                    console.print(f"[green]Forked and switched to session {session_id} from {from_id}[/green]")
+                except ValueError as exc:
+                    console.print(f"[red]{exc}[/red]")
                 continue
 
             in_text_stream = False

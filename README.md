@@ -14,7 +14,8 @@ Core components:
 - **Tool Registry** (`tools/registry.py`): generates JSON Schemas from Python type annotations via Pydantic v2, validates arguments strictly (`extra="forbid"`), and formats validation errors back to the model.
 - **Workspace Tools** (`tools/workspace.py`): `read_file`, `grep_search`, `edit_file` (unique search/replace with unified diff preview), and `run_command` (subprocess with timeout), all confined to the workspace root.
 - **MCP Client** (`tools/mcp_client.py`): JSON-RPC 2.0 client over both `stdio` and `streamable_http` transports configured via `.forge/mcp.json`, registering discovered tools into `ToolRegistry` with namespace isolation and permission policies.
-- **Storage** (`storage.py`): single-file SQLite (WAL mode) storing sessions, message chains (`parent_id`), and tool execution logs.
+- **Storage & Snapshots** (`storage.py`, `snapshots.py`): single-file SQLite (WAL mode) storing sessions, branched message trees (`parent_id` + `head_message_id`), tool execution logs, and pre-edit disk snapshots supporting `/fork` and `/rewind`.
+- **Project Memory** (`memory.py`): SQLite FTS5 + BM25 memory store with recency, confidence, and evidence reranking, exposed via `save_memory` / `search_memory` tools and automatic prompt recall.
 - **Interfaces** (`cli.py`, `server.py`): interactive terminal REPL and FastAPI SSE server (`/api/v1/sessions/{id}/chat/stream` + `/api/v1/approvals/{id}`).
 
 ## Setup
@@ -36,7 +37,7 @@ Set `FORGE_API_KEY`, `FORGE_BASE_URL`, and `FORGE_MODEL` in `.env` (compatible w
 uv run forge --workspace /path/to/repo
 ```
 
-REPL commands: `/new`, `/sessions`, `/tools`, `/mcp`, `/exit`.
+REPL commands: `/new`, `/sessions`, `/tools`, `/mcp`, `/memory`, `/checkpoints`, `/rewind <id>`, `/fork <id>`, `/exit`.
 
 ### MCP Servers (Optional)
 
@@ -76,6 +77,10 @@ Endpoints:
 - `GET /api/v1/sessions`
 - `GET /api/v1/sessions/{session_id}/messages`
 - `GET /api/v1/sessions/{session_id}/tools`
+- `GET /api/v1/sessions/{session_id}/checkpoints`
+- `POST /api/v1/sessions/{session_id}/rewind`
+- `POST /api/v1/sessions/{session_id}/fork`
+- `GET /api/v1/memories` / `POST /api/v1/memories`
 - `POST /api/v1/sessions/{session_id}/chat/stream`
 - `POST /api/v1/approvals/{approval_id}`
 
@@ -94,7 +99,9 @@ src/forge_agent/
 ├── config.py           # Environment configuration
 ├── context.py          # Token budget, output offloading, and safe compaction
 ├── events.py           # Typed event union shared by CLI and SSE
-├── storage.py          # Async SQLite persistence
+├── memory.py           # SQLite FTS5 + BM25 project memory store
+├── snapshots.py        # Pre-edit file snapshots and disk rollback
+├── storage.py          # Async SQLite persistence with fork/rewind tree
 ├── runtime.py          # Streaming ReAct loop
 ├── cli.py              # Rich terminal client
 ├── server.py           # FastAPI SSE server

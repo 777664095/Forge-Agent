@@ -18,8 +18,19 @@ class SessionRecord(BaseModel):
     id: str
     workspace_root: str
     title: str
+    head_message_id: str | None = None
     created_at: str
     updated_at: str
+
+
+class MessageCheckpoint(BaseModel):
+    id: str
+    parent_id: str | None = None
+    role: str
+    content_preview: str
+    tool_calls_count: int = 0
+    has_file_snapshots: bool = False
+    created_at: str
 
 
 class ToolExecutionRecord(BaseModel):
@@ -52,6 +63,7 @@ class SQLiteStorage:
                 id TEXT PRIMARY KEY,
                 workspace_root TEXT NOT NULL,
                 title TEXT NOT NULL,
+                head_message_id TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -89,6 +101,12 @@ class SQLiteStorage:
                 ON tool_executions(session_id, created_at);
             """
         )
+
+        # Backfill head_message_id column transparently for databases created by earlier versions.
+        cursor = await self._conn.execute("PRAGMA table_info(sessions)")
+        cols = {str(row["name"]) for row in await cursor.fetchall()}
+        if "head_message_id" not in cols:
+            await self._conn.execute("ALTER TABLE sessions ADD COLUMN head_message_id TEXT")
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -112,15 +130,29 @@ class SQLiteStorage:
         now = _utc_now()
         ws = str(Path(workspace_root).resolve())
         await self.conn.execute(
-            "INSERT INTO sessions (id, workspace_root, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            """
+            INSERT INTO sessions (id, workspace_root, title, head_message_id, created_at, updated_at)
+            VALUES (?, ?, ?, NULL, ?, ?)
+            """,
             (sid, ws, title, now, now),
         )
         await self.conn.commit()
-        return SessionRecord(id=sid, workspace_root=ws, title=title, created_at=now, updated_at=now)
+        return SessionRecord(
+            id=sid,
+            workspace_root=ws,
+            title=title,
+            head_message_id=None,
+            created_at=now,
+            updated_at=now,
+        )
 
     async def get_session(self, session_id: str) -> SessionRecord | None:
         cursor = await self.conn.execute(
-            "SELECT id, workspace_root, title, created_at, updated_at FROM sessions WHERE id = ?",
+            """
+            SELECT id, workspace_root, title, head_message_id, created_at, updated_at
+            FROM sessions
+            WHERE id = ?
+            """,
             (session_id,),
         )
         row = await cursor.fetchone()
@@ -128,7 +160,12 @@ class SQLiteStorage:
 
     async def list_sessions(self, limit: int = 20) -> list[SessionRecord]:
         cursor = await self.conn.execute(
-            "SELECT id, workspace_root, title, created_at, updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?",
+            """
+            SELECT id, workspace_root, title, head_message_id, created_at, updated_at
+            FROM sessions
+            ORDER BY updated_at DESC
+            LIMIT ?
+            """,
             (limit,),
         )
         return [SessionRecord(**dict(r)) for r in await cursor.fetchall()]
@@ -148,13 +185,17 @@ class SQLiteStorage:
         now = _utc_now()
 
         if parent_id is None:
-            cursor = await self.conn.execute(
-                "SELECT id FROM messages WHERE session_id = ? ORDER BY rowid DESC LIMIT 1",
-                (session_id,),
-            )
-            prev = await cursor.fetchone()
-            if prev is not None:
-                parent_id = prev["id"]
+            sess = await self.get_session(session_id)
+            if sess is not None and sess.head_message_id is not None:
+                parent_id = sess.head_message_id
+            else:
+                cursor = await self.conn.execute(
+                    "SELECT id FROM messages WHERE session_id = ? ORDER BY rowid DESC LIMIT 1",
+                    (session_id,),
+                )
+                prev = await cursor.fetchone()
+                if prev is not None:
+                    parent_id = str(prev["id"])
 
         await self.conn.execute(
             """
@@ -176,17 +217,61 @@ class SQLiteStorage:
                 now,
             ),
         )
-        await self.conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+        await self.conn.execute(
+            "UPDATE sessions SET head_message_id = ?, updated_at = ? WHERE id = ?",
+            (msg_id, now, session_id),
+        )
         await self.conn.commit()
         return msg_id
 
-    async def load_openai_messages(self, session_id: str) -> list[dict[str, Any]]:
+    async def _load_all_session_rows(self, session_id: str) -> list[dict[str, Any]]:
         cursor = await self.conn.execute(
-            "SELECT role, content, tool_calls_json, tool_call_id FROM messages WHERE session_id = ? ORDER BY rowid ASC",
+            """
+            SELECT id, parent_id, role, content, tool_calls_json, tool_call_id, token_usage_json, created_at
+            FROM messages
+            WHERE session_id = ?
+            ORDER BY rowid ASC
+            """,
             (session_id,),
         )
+        return [dict(r) for r in await cursor.fetchall()]
+
+    async def get_lineage_to_message(
+        self, session_id: str, tip_message_id: str
+    ) -> list[dict[str, Any]]:
+        all_rows = await self._load_all_session_rows(session_id)
+        by_id = {str(r["id"]): r for r in all_rows}
+        if tip_message_id not in by_id:
+            raise ValueError(f"Message `{tip_message_id}` does not exist in session `{session_id}`")
+
+        chain: list[dict[str, Any]] = []
+        visited: set[str] = set()
+        cur_id: str | None = tip_message_id
+        while cur_id is not None and cur_id not in visited:
+            visited.add(cur_id)
+            row = by_id.get(cur_id)
+            if row is None:
+                break
+            chain.append(row)
+            cur_id = row["parent_id"]
+        chain.reverse()
+        return chain
+
+    async def get_active_lineage_rows(self, session_id: str) -> list[dict[str, Any]]:
+        sess = await self.get_session(session_id)
+        if sess is None:
+            return []
+        all_rows = await self._load_all_session_rows(session_id)
+        if not all_rows:
+            return []
+        if sess.head_message_id is None:
+            return all_rows
+        return await self.get_lineage_to_message(session_id, sess.head_message_id)
+
+    async def load_openai_messages(self, session_id: str) -> list[dict[str, Any]]:
+        rows = await self.get_active_lineage_rows(session_id)
         messages: list[dict[str, Any]] = []
-        for row in await cursor.fetchall():
+        for row in rows:
             msg: dict[str, Any] = {"role": row["role"]}
             if row["content"] is not None:
                 msg["content"] = row["content"]
@@ -198,6 +283,107 @@ class SQLiteStorage:
                 msg["tool_call_id"] = row["tool_call_id"]
             messages.append(msg)
         return messages
+
+    async def list_message_checkpoints(
+        self,
+        session_id: str,
+        *,
+        snapshot_message_ids: set[str] | None = None,
+    ) -> list[MessageCheckpoint]:
+        rows = await self.get_active_lineage_rows(session_id)
+        snap_ids = snapshot_message_ids or set()
+        checkpoints: list[MessageCheckpoint] = []
+        for row in rows:
+            tc_list = json.loads(row["tool_calls_json"]) if row["tool_calls_json"] else []
+            raw_content = str(row["content"] or "").replace("\n", " ").strip()
+            if not raw_content and tc_list:
+                names = ", ".join(tc.get("function", {}).get("name", "?") for tc in tc_list)
+                raw_content = f"[tool_calls: {names}]"
+            checkpoints.append(
+                MessageCheckpoint(
+                    id=str(row["id"]),
+                    parent_id=row["parent_id"],
+                    role=str(row["role"]),
+                    content_preview=raw_content[:100],
+                    tool_calls_count=len(tc_list),
+                    has_file_snapshots=str(row["id"]) in snap_ids,
+                    created_at=str(row["created_at"]),
+                )
+            )
+        return checkpoints
+
+    async def rewind_session(self, session_id: str, target_message_id: str) -> list[str]:
+        lineage = await self.get_active_lineage_rows(session_id)
+        ids = [str(r["id"]) for r in lineage]
+        if target_message_id not in ids:
+            raise ValueError(
+                f"Target message `{target_message_id}` is not on the active branch of session `{session_id}`"
+            )
+
+        target_idx = ids.index(target_message_id)
+        abandoned_ids = ids[target_idx + 1 :]
+        now = _utc_now()
+        await self.conn.execute(
+            "UPDATE sessions SET head_message_id = ?, updated_at = ? WHERE id = ?",
+            (target_message_id, now, session_id),
+        )
+        await self.conn.commit()
+        return abandoned_ids
+
+    async def fork_session(
+        self,
+        source_session_id: str,
+        from_message_id: str,
+        *,
+        title: str | None = None,
+    ) -> SessionRecord:
+        src = await self.get_session(source_session_id)
+        if src is None:
+            raise ValueError(f"Source session `{source_session_id}` not found")
+
+        lineage = await self.get_lineage_to_message(source_session_id, from_message_id)
+        fork_title = title or f"{src.title} (fork)"
+        new_sess = await self.create_session(src.workspace_root, title=fork_title)
+
+        prev_new_id: str | None = None
+        for row in lineage:
+            new_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+            await self.conn.execute(
+                """
+                INSERT INTO messages (
+                    id, session_id, parent_id, role, content,
+                    tool_calls_json, tool_call_id, token_usage_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_msg_id,
+                    new_sess.id,
+                    prev_new_id,
+                    row["role"],
+                    row["content"],
+                    row["tool_calls_json"],
+                    row["tool_call_id"],
+                    row["token_usage_json"],
+                    row["created_at"],
+                ),
+            )
+            prev_new_id = new_msg_id
+
+        now = _utc_now()
+        await self.conn.execute(
+            "UPDATE sessions SET head_message_id = ?, updated_at = ? WHERE id = ?",
+            (prev_new_id, now, new_sess.id),
+        )
+        await self.conn.commit()
+        return SessionRecord(
+            id=new_sess.id,
+            workspace_root=new_sess.workspace_root,
+            title=new_sess.title,
+            head_message_id=prev_new_id,
+            created_at=new_sess.created_at,
+            updated_at=now,
+        )
 
     async def record_tool_execution(
         self,

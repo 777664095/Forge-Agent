@@ -14,7 +14,9 @@ from pydantic import BaseModel, Field
 from .config import get_settings, setup_logging
 from .context import ContextManager
 from .events import ApprovalDecision, ApprovalRequestEvent, ErrorEvent
+from .memory import MemoryCategory, MemoryStore, register_memory_tools
 from .runtime import AgentRuntime
+from .snapshots import SnapshotManager, rewind_session_with_snapshots
 from .storage import SQLiteStorage
 from .tools import MCPClientManager, ToolRegistry, register_workspace_tools
 
@@ -34,6 +36,23 @@ class ApprovalSubmitRequest(BaseModel):
     feedback: str = ""
 
 
+class RewindRequest(BaseModel):
+    target_message_id: str = Field(..., min_length=1)
+    restore_files: bool = True
+
+
+class ForkRequest(BaseModel):
+    from_message_id: str = Field(..., min_length=1)
+    title: str | None = Field(default=None, max_length=120)
+
+
+class UpsertMemoryRequest(BaseModel):
+    category: MemoryCategory
+    fact_key: str = Field(..., min_length=1, max_length=80)
+    content: str = Field(..., min_length=1, max_length=1000)
+    confidence: float = Field(default=0.85, ge=0.1, le=1.0)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
@@ -45,8 +64,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     storage = SQLiteStorage(db_path)
     await storage.initialize()
 
+    memory_store = MemoryStore(storage.conn, workspace)
+    await memory_store.initialize()
+    snapshot_manager = SnapshotManager(storage.conn, workspace)
+    await snapshot_manager.initialize()
+
     registry = ToolRegistry()
-    register_workspace_tools(registry, workspace, max_output_chars=settings.max_output_chars)
+    register_workspace_tools(
+        registry,
+        workspace,
+        max_output_chars=settings.max_output_chars,
+        on_before_edit=snapshot_manager.capture_before_edit,
+    )
+    register_memory_tools(registry, memory_store)
 
     mcp_manager = MCPClientManager(workspace)
     await mcp_manager.load_from_config(settings.resolved_mcp_config_path(workspace), registry)
@@ -71,11 +101,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         max_steps=settings.max_steps,
         tool_timeout_seconds=settings.tool_timeout_seconds,
         context_manager=context_manager,
+        memory_store=memory_store,
     )
 
     app.state.settings = settings
     app.state.workspace = workspace
     app.state.storage = storage
+    app.state.memory_store = memory_store
+    app.state.snapshots = snapshot_manager
     app.state.registry = registry
     app.state.mcp_manager = mcp_manager
     app.state.client = client
@@ -151,6 +184,80 @@ async def get_session_tools(session_id: str, request: Request) -> list[dict[str,
         raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
     records = await storage.list_tool_executions(session_id)
     return [r.model_dump() for r in records]
+
+
+@app.get("/api/v1/sessions/{session_id}/checkpoints")
+async def get_session_checkpoints(session_id: str, request: Request) -> list[dict[str, Any]]:
+    storage: SQLiteStorage = request.app.state.storage
+    snapshots: SnapshotManager = request.app.state.snapshots
+    if await storage.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    snap_ids = await snapshots.list_snapshot_message_ids(session_id)
+    checkpoints = await storage.list_message_checkpoints(session_id, snapshot_message_ids=snap_ids)
+    return [cp.model_dump() for cp in checkpoints]
+
+
+@app.post("/api/v1/sessions/{session_id}/rewind")
+async def rewind_session(
+    session_id: str, body: RewindRequest, request: Request
+) -> dict[str, Any]:
+    storage: SQLiteStorage = request.app.state.storage
+    snapshots: SnapshotManager = request.app.state.snapshots
+    if await storage.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    try:
+        res = await rewind_session_with_snapshots(
+            storage,
+            snapshots,
+            session_id,
+            body.target_message_id,
+            restore_files=body.restore_files,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return res.model_dump()
+
+
+@app.post("/api/v1/sessions/{session_id}/fork")
+async def fork_session(
+    session_id: str, body: ForkRequest, request: Request
+) -> dict[str, Any]:
+    storage: SQLiteStorage = request.app.state.storage
+    if await storage.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    try:
+        forked = await storage.fork_session(
+            session_id, body.from_message_id, title=body.title
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return forked.model_dump()
+
+
+@app.get("/api/v1/memories")
+async def list_or_search_memories(
+    request: Request, q: str = "", limit: int = 10
+) -> list[dict[str, Any]]:
+    memory_store: MemoryStore = request.app.state.memory_store
+    clamped = min(max(limit, 1), 50)
+    items = (
+        await memory_store.search(q, limit=clamped)
+        if q.strip()
+        else await memory_store.list_recent(limit=clamped)
+    )
+    return [m.model_dump() for m in items]
+
+
+@app.post("/api/v1/memories")
+async def upsert_memory(body: UpsertMemoryRequest, request: Request) -> dict[str, Any]:
+    memory_store: MemoryStore = request.app.state.memory_store
+    saved = await memory_store.upsert(
+        category=body.category,
+        fact_key=body.fact_key,
+        content=body.content,
+        confidence=body.confidence,
+    )
+    return saved.model_dump()
 
 
 @app.post("/api/v1/approvals/{approval_id}")

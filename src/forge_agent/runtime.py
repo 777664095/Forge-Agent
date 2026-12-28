@@ -25,6 +25,8 @@ from .events import (
     ToolEndEvent,
     ToolStartEvent,
 )
+from .memory import MemoryStore
+from .snapshots import active_edit_context
 from .storage import SQLiteStorage
 from .tools.registry import PermissionLevel, ToolRegistry
 
@@ -111,6 +113,7 @@ class AgentRuntime:
         max_steps: int = 12,
         tool_timeout_seconds: float = 20.0,
         context_manager: ContextManager | None = None,
+        memory_store: MemoryStore | None = None,
     ) -> None:
         self.client = client
         self.model = model
@@ -120,13 +123,17 @@ class AgentRuntime:
         self.max_steps = max_steps
         self.tool_timeout_seconds = tool_timeout_seconds
         self.context_manager = context_manager or ContextManager(self.workspace_root)
+        self.memory_store = memory_store
 
-    def _build_system_prompt(self) -> str:
-        return (
+    def _build_system_prompt(self, memory_block: str = "") -> str:
+        prompt = (
             f"{CORE_SYSTEM_PROMPT}\n"
             f"Workspace root: `{self.workspace_root}`\n"
             f"Available tools: {', '.join(self.registry.list_names())}"
         )
+        if memory_block:
+            prompt = f"{prompt}\n\n{memory_block}"
+        return prompt
 
     async def run_turn(
         self,
@@ -141,8 +148,11 @@ class AgentRuntime:
 
         await self.storage.append_message(session_id, "user", user_input)
         history = await self.storage.load_openai_messages(session_id)
+        memory_block = ""
+        if self.memory_store is not None:
+            memory_block = await self.memory_store.build_prompt_context(user_input, limit=5)
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._build_system_prompt()},
+            {"role": "system", "content": self._build_system_prompt(memory_block)},
             *history,
         ]
 
@@ -253,7 +263,7 @@ class AgentRuntime:
                 assistant_msg["tool_calls"] = ordered_tool_calls
 
             messages.append(assistant_msg)
-            await self.storage.append_message(
+            assistant_msg_id = await self.storage.append_message(
                 session_id,
                 "assistant",
                 assistant_text,
@@ -391,11 +401,12 @@ class AgentRuntime:
                                 "Adjust your plan accordingly and do not repeat this request."
                             )
                         else:
-                            status, output = await self.registry.execute_validated(
-                                t_name,
-                                parsed_args,
-                                timeout_seconds=self.tool_timeout_seconds,
-                            )
+                            with active_edit_context(session_id, assistant_msg_id, t_call_id):
+                                status, output = await self.registry.execute_validated(
+                                    t_name,
+                                    parsed_args,
+                                    timeout_seconds=self.tool_timeout_seconds,
+                                )
                             if loop_cnt == 2 and loop_note:
                                 output = output + loop_note
 

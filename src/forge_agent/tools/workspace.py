@@ -4,7 +4,7 @@ import asyncio
 import difflib
 import re
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Awaitable, Callable
 
 from pydantic import Field
 
@@ -125,6 +125,7 @@ def register_workspace_tools(
     workspace_root: Path,
     *,
     max_output_chars: int = 8000,
+    on_before_edit: Callable[[Path], Awaitable[Any]] | None = None,
 ) -> None:
     root = workspace_root.resolve()
 
@@ -209,7 +210,7 @@ def register_workspace_tools(
         permission=PermissionLevel.REQUIRE_APPROVAL,
         preview_builder=lambda args: _compute_edit_preview(root, args),
     )
-    def edit_file(
+    async def edit_file(
         path: Annotated[str, Field(min_length=1, description="Relative path to target file")],
         old_text: Annotated[str, Field(description="Exact text to replace; empty string creates a new file")],
         new_text: Annotated[str, Field(description="Replacement text")],
@@ -220,6 +221,8 @@ def register_workspace_tools(
         if not target.exists():
             if old_text != "":
                 return f"[FILE_NOT_FOUND] `{path}` does not exist. Pass empty old_text to create it."
+            if on_before_edit is not None:
+                await on_before_edit(target)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(new_text, encoding="utf-8")
             return f"[CREATED] {path} ({len(new_text.splitlines())} lines)"
@@ -238,6 +241,8 @@ def register_workspace_tools(
                 "Include more surrounding context lines."
             )
 
+        if on_before_edit is not None:
+            await on_before_edit(target)
         updated = orig.replace(old_text, new_text, 1)
         target.write_text(updated, encoding="utf-8")
         diff_text = "".join(
