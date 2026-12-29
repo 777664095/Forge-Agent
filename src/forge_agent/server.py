@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
@@ -15,7 +15,9 @@ from .config import get_settings, setup_logging
 from .context import ContextManager
 from .events import ApprovalDecision, ApprovalRequestEvent, ErrorEvent
 from .memory import MemoryCategory, MemoryStore, register_memory_tools
+from .multi_agent import SubAgentCoordinator, WorkspaceLockManager, register_multi_agent_tools
 from .runtime import AgentRuntime
+from .sandbox import CommandSandbox, SandboxConfig
 from .skills import SkillEvolver, SkillRegistry, WorkspaceInstructionsLoader, register_skill_tools
 from .snapshots import SnapshotManager, rewind_session_with_snapshots
 from .storage import SQLiteStorage
@@ -30,6 +32,7 @@ class CreateSessionRequest(BaseModel):
 
 class ChatStreamRequest(BaseModel):
     message: str = Field(..., min_length=1)
+    mode: Literal["agent", "plan"] = "agent"
 
 
 class ApprovalSubmitRequest(BaseModel):
@@ -77,6 +80,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     skill_registry = SkillRegistry(workspace)
     skill_registry.discover()
     skill_evolver = SkillEvolver(skill_registry)
+    lock_manager = WorkspaceLockManager(workspace)
+    sandbox = CommandSandbox(
+        SandboxConfig(
+            mode=settings.sandbox_mode,
+            memory_limit_mb=settings.sandbox_memory_mb,
+            max_processes=settings.sandbox_max_processes,
+            docker_image=settings.sandbox_docker_image,
+            docker_network_none=settings.sandbox_docker_network_none,
+        )
+    )
 
     registry = ToolRegistry()
     register_workspace_tools(
@@ -84,6 +97,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         workspace,
         max_output_chars=settings.max_output_chars,
         on_before_edit=snapshot_manager.capture_before_edit,
+        lock_manager=lock_manager,
+        sandbox=sandbox,
     )
     register_memory_tools(registry, memory_store)
     register_skill_tools(registry, skill_registry)
@@ -95,6 +110,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         api_key=settings.api_key.get_secret_value() or "sk-placeholder",
         base_url=settings.base_url,
     )
+    coordinator = SubAgentCoordinator(
+        client=client,
+        model=settings.model,
+        storage=storage,
+        parent_registry=registry,
+        workspace_root=workspace,
+        lock_manager=lock_manager,
+        snapshot_manager=snapshot_manager,
+        memory_store=memory_store,
+        instructions_loader=instructions_loader,
+        skill_registry=skill_registry,
+        tool_timeout_seconds=settings.tool_timeout_seconds,
+    )
+    register_multi_agent_tools(registry, coordinator)
     context_manager = ContextManager(
         workspace,
         token_budget=settings.context_token_budget,
@@ -124,6 +153,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.instructions_loader = instructions_loader
     app.state.skill_registry = skill_registry
     app.state.skill_evolver = skill_evolver
+    app.state.lock_manager = lock_manager
+    app.state.sandbox = sandbox
+    app.state.coordinator = coordinator
     app.state.registry = registry
     app.state.mcp_manager = mcp_manager
     app.state.client = client
@@ -156,6 +188,7 @@ async def health_check(request: Request) -> dict[str, Any]:
     return {
         "status": "ok",
         "workspace": str(request.app.state.workspace),
+        "sandbox_backend": request.app.state.sandbox.resolved_backend(),
         "tools": request.app.state.registry.list_names(),
         "mcp_servers": [s.name for s in mcp_manager.connected_servers],
     }
@@ -266,6 +299,15 @@ async def get_session_tools(session_id: str, request: Request) -> list[dict[str,
         raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
     records = await storage.list_tool_executions(session_id)
     return [r.model_dump() for r in records]
+
+
+@app.get("/api/v1/sessions/{session_id}/subagents")
+async def get_session_subagents(session_id: str, request: Request) -> list[dict[str, Any]]:
+    storage: SQLiteStorage = request.app.state.storage
+    if await storage.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    coordinator: SubAgentCoordinator = request.app.state.coordinator
+    return [rep.model_dump() for rep in coordinator.list_reports(session_id)]
 
 
 @app.get("/api/v1/sessions/{session_id}/checkpoints")
@@ -385,6 +427,7 @@ async def chat_stream(
             async for event in runtime.run_turn(
                 session_id,
                 body.message,
+                mode=body.mode,
                 approval_handler=_sse_approval_handler,
             ):
                 if await request.is_disconnected():

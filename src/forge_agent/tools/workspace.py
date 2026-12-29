@@ -1,14 +1,18 @@
 from __future__ import annotations
 
-import asyncio
 import difflib
 import re
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Annotated, Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Annotated, Any, Awaitable, Callable
 
 from pydantic import Field
 
+from ..sandbox import CommandSandbox
 from .registry import PermissionLevel, ToolRegistry
+
+if TYPE_CHECKING:
+    from ..multi_agent import WorkspaceLockManager
 
 IGNORED_DIRS = {
     ".git",
@@ -126,8 +130,11 @@ def register_workspace_tools(
     *,
     max_output_chars: int = 8000,
     on_before_edit: Callable[[Path], Awaitable[Any]] | None = None,
+    lock_manager: WorkspaceLockManager | None = None,
+    sandbox: CommandSandbox | None = None,
 ) -> None:
     root = workspace_root.resolve()
+    cmd_sandbox = sandbox or CommandSandbox()
 
     @registry.register(name="read_file", permission=PermissionLevel.READ_ONLY)
     def read_file(
@@ -217,50 +224,52 @@ def register_workspace_tools(
     ) -> str:
         """Apply an exact search/replace edit to a workspace file. old_text must match uniquely."""
         target = resolve_safe_path(root, path)
+        lock_ctx = lock_manager.path_write(target) if lock_manager is not None else nullcontext()
 
-        if not target.exists():
-            if old_text != "":
-                return f"[FILE_NOT_FOUND] `{path}` does not exist. Pass empty old_text to create it."
+        async with lock_ctx:
+            if not target.exists():
+                if old_text != "":
+                    return f"[FILE_NOT_FOUND] `{path}` does not exist. Pass empty old_text to create it."
+                if on_before_edit is not None:
+                    await on_before_edit(target)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(new_text, encoding="utf-8")
+                return f"[CREATED] {path} ({len(new_text.splitlines())} lines)"
+
+            if old_text == "":
+                return f"[EDIT_CONFLICT] `{path}` already exists; provide a unique old_text snippet."
+
+            orig = target.read_text(encoding="utf-8")
+            hits = _find_all_match_lines(orig, old_text)
+            if len(hits) == 0:
+                return f"[MATCH_NOT_FOUND] old_text not found in `{path}`. Re-read the file before retrying."
+            if len(hits) > 1:
+                locs = ", ".join(f"L{ln}" for ln in hits[:8])
+                return (
+                    f"[AMBIGUOUS_MATCH] old_text matched {len(hits)} times in `{path}` ({locs}). "
+                    "Include more surrounding context lines."
+                )
+
             if on_before_edit is not None:
                 await on_before_edit(target)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(new_text, encoding="utf-8")
-            return f"[CREATED] {path} ({len(new_text.splitlines())} lines)"
-
-        if old_text == "":
-            return f"[EDIT_CONFLICT] `{path}` already exists; provide a unique old_text snippet."
-
-        orig = target.read_text(encoding="utf-8")
-        hits = _find_all_match_lines(orig, old_text)
-        if len(hits) == 0:
-            return f"[MATCH_NOT_FOUND] old_text not found in `{path}`. Re-read the file before retrying."
-        if len(hits) > 1:
-            locs = ", ".join(f"L{ln}" for ln in hits[:8])
-            return (
-                f"[AMBIGUOUS_MATCH] old_text matched {len(hits)} times in `{path}` ({locs}). "
-                "Include more surrounding context lines."
+            updated = orig.replace(old_text, new_text, 1)
+            target.write_text(updated, encoding="utf-8")
+            diff_text = "".join(
+                difflib.unified_diff(
+                    orig.splitlines(keepends=True),
+                    updated.splitlines(keepends=True),
+                    fromfile=f"a/{path}",
+                    tofile=f"b/{path}",
+                    n=2,
+                )
             )
-
-        if on_before_edit is not None:
-            await on_before_edit(target)
-        updated = orig.replace(old_text, new_text, 1)
-        target.write_text(updated, encoding="utf-8")
-        diff_text = "".join(
-            difflib.unified_diff(
-                orig.splitlines(keepends=True),
-                updated.splitlines(keepends=True),
-                fromfile=f"a/{path}",
-                tofile=f"b/{path}",
-                n=2,
-            )
-        )
-        return f"[APPLIED] {path} (L{hits[0]}):\n{diff_text}"
+            return f"[APPLIED] {path} (L{hits[0]}):\n{diff_text}"
 
     @registry.register(
         name="run_command",
         permission=PermissionLevel.REQUIRE_APPROVAL,
         preview_builder=lambda args: (
-            f"Run command (timeout {args.get('timeout_sec', 15)}s)",
+            f"Run command in {cmd_sandbox.resolved_backend()} sandbox (timeout {args.get('timeout_sec', 15)}s)",
             f"cwd: {root}\ncmd: {args.get('command', '')}",
         ),
     )
@@ -268,35 +277,17 @@ def register_workspace_tools(
         command: Annotated[str, Field(min_length=1, description="Shell command to execute in workspace root")],
         timeout_sec: Annotated[float, Field(gt=0, le=120.0, description="Timeout in seconds")] = 15.0,
     ) -> str:
-        """Run a shell command in the workspace root and return exit code, stdout, and stderr."""
-        proc = await asyncio.create_subprocess_shell(
-            command,
-            cwd=str(root),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            try:
-                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
-            except asyncio.TimeoutError:
-                proc.kill()
-                try:
-                    await asyncio.wait_for(proc.communicate(), timeout=2.0)
-                except asyncio.TimeoutError:
-                    await proc.wait()
-                return f"[COMMAND_TIMEOUT] Killed after {timeout_sec:.1f}s: {command}"
-        finally:
-            transport = getattr(proc, "_transport", None)
-            if transport is not None:
-                transport.close()
-            # Yield one loop tick so Windows ProactorEventLoop finishes pipe cleanup before loop shutdown.
-            await asyncio.sleep(0)
+        """Run a shell command in the sandboxed workspace root under an exclusive workspace lock."""
+        lock_ctx = lock_manager.workspace_exclusive() if lock_manager is not None else nullcontext()
+        async with lock_ctx:
+            res = await cmd_sandbox.execute(command, root, timeout_sec=timeout_sec)
 
-        stdout_s = stdout_b.decode("utf-8", errors="replace").strip()
-        stderr_s = stderr_b.decode("utf-8", errors="replace").strip()
-        parts = [f"exit_code: {proc.returncode}"]
-        if stdout_s:
-            parts.append(f"--- STDOUT ---\n{stdout_s}")
-        if stderr_s:
-            parts.append(f"--- STDERR ---\n{stderr_s}")
+        if res.timed_out:
+            return f"[COMMAND_TIMEOUT] Killed after {timeout_sec:.1f}s ({res.backend}): {command}"
+
+        parts = [f"exit_code: {res.exit_code} (sandbox={res.backend}, {res.duration_ms}ms)"]
+        if res.stdout:
+            parts.append(f"--- STDOUT ---\n{res.stdout}")
+        if res.stderr:
+            parts.append(f"--- STDERR ---\n{res.stderr}")
         return _truncate_head_tail("\n".join(parts), max_output_chars)

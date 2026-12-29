@@ -5,6 +5,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
+from typing import Literal
 
 from openai import AsyncOpenAI
 from rich.console import Console
@@ -25,7 +26,9 @@ from .events import (
     ToolStartEvent,
 )
 from .memory import MemoryStore, register_memory_tools
+from .multi_agent import SubAgentCoordinator, WorkspaceLockManager, register_multi_agent_tools
 from .runtime import AgentRuntime
+from .sandbox import CommandSandbox, SandboxConfig
 from .skills import SkillEvolver, SkillRegistry, WorkspaceInstructionsLoader, register_skill_tools
 from .snapshots import SnapshotManager, rewind_session_with_snapshots
 from .storage import SQLiteStorage
@@ -64,13 +67,20 @@ async def _terminal_approval_prompt(
     return ApprovalDecision(approved=False, feedback=choice)
 
 
-def _print_banner(workspace: Path, model: str, session_id: str, tools: list[str]) -> None:
+def _print_banner(
+    workspace: Path,
+    model: str,
+    session_id: str,
+    mode: str,
+    sandbox_backend: str,
+    tools: list[str],
+) -> None:
     info = (
         f"[bold cyan]workspace[/bold cyan]: {workspace}\n"
-        f"[bold cyan]model[/bold cyan]    : {model}\n"
+        f"[bold cyan]model[/bold cyan]    : {model}  ([bold]{mode}[/bold] mode | sandbox={sandbox_backend})\n"
         f"[bold cyan]session[/bold cyan]  : {session_id}\n"
         f"[bold cyan]tools[/bold cyan]    : {', '.join(tools)}\n"
-        "[dim]commands : /new  /sessions  /tools  /mcp  /skills  /evolve  /memory  /checkpoints  /rewind <id>  /fork <id>  /exit[/dim]"
+        "[dim]commands : /mode [plan|agent]  /subagents  /new  /sessions  /tools  /mcp  /skills  /evolve  /memory  /checkpoints  /rewind <id>  /fork <id>  /exit[/dim]"
     )
     console.print(Panel(info, title="[bold green]forge-agent[/bold green]", border_style="green"))
 
@@ -99,6 +109,16 @@ async def _run_repl(args: argparse.Namespace) -> None:
     skill_registry = SkillRegistry(workspace)
     skill_registry.discover()
     skill_evolver = SkillEvolver(skill_registry)
+    lock_manager = WorkspaceLockManager(workspace)
+    sandbox = CommandSandbox(
+        SandboxConfig(
+            mode=settings.sandbox_mode,
+            memory_limit_mb=settings.sandbox_memory_mb,
+            max_processes=settings.sandbox_max_processes,
+            docker_image=settings.sandbox_docker_image,
+            docker_network_none=settings.sandbox_docker_network_none,
+        )
+    )
 
     registry = ToolRegistry()
     register_workspace_tools(
@@ -106,6 +126,8 @@ async def _run_repl(args: argparse.Namespace) -> None:
         workspace,
         max_output_chars=settings.max_output_chars,
         on_before_edit=snapshot_manager.capture_before_edit,
+        lock_manager=lock_manager,
+        sandbox=sandbox,
     )
     register_memory_tools(registry, memory_store)
     register_skill_tools(registry, skill_registry)
@@ -114,6 +136,20 @@ async def _run_repl(args: argparse.Namespace) -> None:
     await mcp_manager.load_from_config(settings.resolved_mcp_config_path(workspace), registry)
 
     client = AsyncOpenAI(api_key=api_key, base_url=settings.base_url)
+    coordinator = SubAgentCoordinator(
+        client=client,
+        model=model,
+        storage=storage,
+        parent_registry=registry,
+        workspace_root=workspace,
+        lock_manager=lock_manager,
+        snapshot_manager=snapshot_manager,
+        memory_store=memory_store,
+        instructions_loader=instructions_loader,
+        skill_registry=skill_registry,
+        tool_timeout_seconds=settings.tool_timeout_seconds,
+    )
+    register_multi_agent_tools(registry, coordinator)
     context_manager = ContextManager(
         workspace,
         token_budget=settings.context_token_budget,
@@ -144,11 +180,20 @@ async def _run_repl(args: argparse.Namespace) -> None:
             sess = await storage.create_session(workspace, title=workspace.name)
 
         session_id = sess.id
-        _print_banner(workspace, model, session_id, registry.list_names())
+        current_mode: Literal["agent", "plan"] = args.mode
+        _print_banner(
+            workspace,
+            model,
+            session_id,
+            current_mode,
+            sandbox.resolved_backend(),
+            registry.list_names(),
+        )
 
         while True:
+            prompt_str = "\n[plan] > " if current_mode == "plan" else "\n> "
             try:
-                user_text = (await asyncio.to_thread(input, "\n> ")).strip()
+                user_text = (await asyncio.to_thread(input, prompt_str)).strip()
             except (EOFError, KeyboardInterrupt):
                 console.print()
                 break
@@ -157,6 +202,31 @@ async def _run_repl(args: argparse.Namespace) -> None:
                 continue
             if user_text in ("/exit", "/quit"):
                 break
+            if user_text == "/mode" or user_text.startswith("/mode "):
+                arg = user_text[len("/mode") :].strip().lower()
+                if not arg:
+                    console.print(f"[cyan]Current mode: {current_mode}[/cyan]")
+                elif arg in ("agent", "plan"):
+                    current_mode = arg  # type: ignore[assignment]
+                    console.print(f"[green]Switched to {current_mode} mode[/green]")
+                else:
+                    console.print("[red]Usage: /mode [plan|agent][/red]")
+                continue
+            if user_text == "/subagents":
+                reports = coordinator.list_reports(session_id)
+                if not reports:
+                    console.print("[dim]No sub-agent reports in current session.[/dim]")
+                    continue
+                tbl = Table(title=f"Sub-Agent Reports ({session_id})")
+                tbl.add_column("Thread", style="cyan")
+                tbl.add_column("Role")
+                tbl.add_column("Status")
+                tbl.add_column("ms", justify="right")
+                tbl.add_column("Summary")
+                for rep in reports:
+                    tbl.add_row(rep.thread_id, rep.role, rep.status, str(rep.duration_ms), rep.summary[:80])
+                console.print(tbl)
+                continue
             if user_text == "/new":
                 sess = await storage.create_session(workspace, title=workspace.name)
                 session_id = sess.id
@@ -411,6 +481,7 @@ async def _run_repl(args: argparse.Namespace) -> None:
                 async for event in runtime.run_turn(
                     session_id,
                     user_text,
+                    mode=current_mode,
                     approval_handler=lambda req: _terminal_approval_prompt(
                         req, auto_approve=args.auto_approve
                     ),
@@ -457,6 +528,7 @@ def main() -> None:
     parser.add_argument("-w", "--workspace", default=None, help="Workspace directory path")
     parser.add_argument("-s", "--session", default=None, help="Resume an existing session id")
     parser.add_argument("-m", "--model", default=None, help="Override model name")
+    parser.add_argument("--mode", choices=("agent", "plan"), default="agent", help="Initial runtime mode")
     parser.add_argument("--auto-approve", action="store_true", help="Auto-approve mutating tools")
     asyncio.run(_run_repl(parser.parse_args()))
 

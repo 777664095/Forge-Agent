@@ -9,7 +9,9 @@
 `forge-agent` 在指定本地目录内运行异步工具调用循环，提供会话持久化、工具参数强校验以及针对修改类操作的人工审批机制。
 
 核心模块：
-- **运行时引擎**（`runtime.py`）：兼容 OpenAI 协议的流式 ReAct 循环，支持分片 `tool_calls` 拼装、只读工具并发执行、重复调用死循环拦截以及步数上限收敛。
+- **运行时引擎**（`runtime.py`）：兼容 OpenAI 协议的流式 ReAct 循环，支持 `plan`（纯只读规划）与 `agent` 双模式切换、分片 `tool_calls` 拼装、只读工具并发执行、重复调用死循环拦截以及步数上限收敛。
+- **多 Agent 协作与路径并发锁**（`multi_agent.py`）：按独立线程隔离 `explorer`（只读并行）与 `worker`（路径受限）子 Agent 上下文并通过内存信箱回传报告；以路径为单位协调并发写入（不同文件并行修改，执行命令时独占工作区写权限）。
+- **命令执行沙箱**（`sandbox.py`）：自动净化敏感环境变量，原生支持 Windows Job Object（整棵进程树原子强杀、内存与进程数配额）、POSIX 进程组隔离以及可选的加固 Docker 沙箱后端（`--network=none`、`--read-only`、`--pids-limit`）。
 - **上下文治理**（`context.py`）：支持动态校准的 Token 预算估算、超长工具输出落盘 `.forge_data/scratch/`、陈旧工具输出折叠以及按原子轮次切分的安全摘要压缩（不破坏 `tool_calls`/`tool` 配对）。
 - **工具注册表**（`tools/registry.py`）：基于 Pydantic v2 从 Python 类型注解自动导出 JSON Schema，执行严格参数校验（`extra="forbid"`），并将校验错误信息格式化回传给模型。
 - **工作区工具**（`tools/workspace.py`）：提供 `read_file`、`grep_search`、`edit_file`（唯一匹配局部替换与 Unified Diff 预览）和 `run_command`（带超时控制的子进程执行），所有路径操作严格限定在工作区根目录内。
@@ -38,7 +40,7 @@ cp .env.example .env
 uv run forge --workspace /path/to/repo
 ```
 
-终端内置命令：`/new`、`/sessions`、`/tools`、`/mcp`、`/skills`、`/evolve`、`/memory`、`/checkpoints`、`/rewind <id>`、`/fork <id>`、`/exit`。
+终端内置命令：`/mode [plan|agent]`、`/subagents`、`/new`、`/sessions`、`/tools`、`/mcp`、`/skills`、`/evolve`、`/memory`、`/checkpoints`、`/rewind <id>`、`/fork <id>`、`/exit`。
 
 ### 接入外部 MCP 服务（可选）
 
@@ -80,6 +82,7 @@ uv run forge-server
 - `GET /api/v1/sessions`
 - `GET /api/v1/sessions/{session_id}/messages`
 - `GET /api/v1/sessions/{session_id}/tools`
+- `GET /api/v1/sessions/{session_id}/subagents`
 - `GET /api/v1/sessions/{session_id}/checkpoints`
 - `POST /api/v1/sessions/{session_id}/rewind`
 - `POST /api/v1/sessions/{session_id}/fork`
@@ -103,6 +106,8 @@ src/forge_agent/
 ├── context.py          # Token 预算、大输出落盘与安全压缩
 ├── events.py           # CLI 与 SSE 共用的事件类型定义
 ├── memory.py           # SQLite FTS5 + BM25 项目记忆库
+├── multi_agent.py      # 路径级并发锁与线程隔离 Sub-Agent 协作
+├── sandbox.py          # Windows Job Object / POSIX / Docker 命令沙箱
 ├── skills.py           # 分层 AGENTS.md、SKILL.md 渐进加载与轨迹自进化
 ├── snapshots.py        # 写前文件快照与磁盘回滚
 ├── storage.py          # 异步 SQLite 持久化与分支消息树

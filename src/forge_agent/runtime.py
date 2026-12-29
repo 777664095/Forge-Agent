@@ -10,7 +10,7 @@ import uuid
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal
 
 from openai import AsyncOpenAI
 
@@ -136,27 +136,52 @@ class AgentRuntime:
     def _build_system_prompt(
         self,
         *,
+        mode: Literal["agent", "plan"] = "agent",
+        allowed_tool_names: list[str] | None = None,
         instructions_block: str = "",
         skills_block: str = "",
         memory_block: str = "",
     ) -> str:
+        tool_list = allowed_tool_names if allowed_tool_names is not None else self.registry.list_names()
         sections = [
             (
                 f"{CORE_SYSTEM_PROMPT}\n"
                 f"Workspace root: `{self.workspace_root}`\n"
-                f"Available tools: {', '.join(self.registry.list_names())}"
+                f"Runtime mode: `{mode}`\n"
+                f"Available tools: {', '.join(tool_list)}"
             )
         ]
+        if mode == "plan":
+            sections.append(
+                "<mode_directive>\n"
+                "PLAN MODE ACTIVE: Read-only tools only. Inspect the codebase thoroughly and output a "
+                "concrete implementation plan (files, line ranges, risks, verification commands) "
+                "without modifying files or executing shell commands.\n"
+                "</mode_directive>"
+            )
         for block in (instructions_block, skills_block, memory_block):
             if block:
                 sections.append(block)
         return "\n\n".join(sections)
+
+    def _active_tool_schemas(self, mode: Literal["agent", "plan"]) -> tuple[list[dict[str, Any]], list[str]]:
+        if mode != "plan":
+            return self.registry.openai_schemas, self.registry.list_names()
+        schemas: list[dict[str, Any]] = []
+        names: list[str] = []
+        for name in self.registry.list_names():
+            tool = self.registry.get(name)
+            if tool is not None and tool.permission == PermissionLevel.READ_ONLY:
+                schemas.append(tool.openai_schema)
+                names.append(name)
+        return schemas, names
 
     async def run_turn(
         self,
         session_id: str,
         user_input: str,
         *,
+        mode: Literal["agent", "plan"] = "agent",
         approval_handler: ApprovalHandler | None = None,
         on_approval_request: Callable[[ApprovalRequestEvent], Awaitable[None]] | None = None,
     ) -> AsyncIterator[AgentEvent]:
@@ -165,6 +190,7 @@ class AgentRuntime:
 
         await self.storage.append_message(session_id, "user", user_input)
         history = await self.storage.load_openai_messages(session_id)
+        tool_schemas, allowed_tool_names = self._active_tool_schemas(mode)
         focus_paths = _PATH_HINT_RE.findall(user_input)
         instructions_block = (
             self.instructions_loader.build_prompt_block(focus_paths=focus_paths)
@@ -185,6 +211,8 @@ class AgentRuntime:
             {
                 "role": "system",
                 "content": self._build_system_prompt(
+                    mode=mode,
+                    allowed_tool_names=allowed_tool_names,
                     instructions_block=instructions_block,
                     skills_block=skills_block,
                     memory_block=memory_block,
@@ -193,7 +221,6 @@ class AgentRuntime:
             *history,
         ]
 
-        tool_schemas = self.registry.openai_schemas
         total_prompt_tokens = 0
         total_completion_tokens = 0
         final_text = ""
@@ -355,9 +382,10 @@ class AgentRuntime:
                     elif val_err is not None or parsed_args is None:
                         status, output = "error", val_err or "[INVALID_ARGUMENTS]"
                     else:
-                        status, output = await self.registry.execute_validated(
-                            t_name, parsed_args, timeout_seconds=self.tool_timeout_seconds
-                        )
+                        with active_edit_context(session_id, assistant_msg_id, t_call_id):
+                            status, output = await self.registry.execute_validated(
+                                t_name, parsed_args, timeout_seconds=self.tool_timeout_seconds
+                            )
                         if loop_note:
                             output = output + loop_note
 
@@ -406,46 +434,57 @@ class AgentRuntime:
                         status, output = "error", val_err or "[INVALID_ARGUMENTS]"
                     else:
                         tool_meta = self.registry.get(t_name)
-                        approved = True
-                        reject_feedback = ""
-
                         if (
-                            tool_meta is not None
-                            and tool_meta.permission == PermissionLevel.REQUIRE_APPROVAL
+                            mode == "plan"
+                            and tool_meta is not None
+                            and tool_meta.permission != PermissionLevel.READ_ONLY
                         ):
-                            summary, preview = self.registry.build_approval_preview(
-                                t_name, parsed_args
-                            )
-                            approval_req = ApprovalRequestEvent(
-                                approval_id=f"apr_{uuid.uuid4().hex[:10]}",
-                                tool_call_id=t_call_id,
-                                tool_name=t_name,
-                                summary=summary,
-                                preview=preview,
-                            )
-                            yield approval_req
-                            if on_approval_request is not None:
-                                await on_approval_request(approval_req)
-                            decision = await handler(approval_req)
-                            approved = decision.approved
-                            reject_feedback = decision.feedback.strip()
-
-                        if not approved:
                             status = "rejected"
-                            reason = reject_feedback or "Rejected by user"
                             output = (
-                                f"[APPROVAL_REJECTED] `{t_name}` rejected. Feedback: {reason}. "
-                                "Adjust your plan accordingly and do not repeat this request."
+                                f"[PLAN_MODE_BLOCKED] Tool `{t_name}` is disabled in plan mode. "
+                                "Include this action in your written plan instead of executing it."
                             )
                         else:
-                            with active_edit_context(session_id, assistant_msg_id, t_call_id):
-                                status, output = await self.registry.execute_validated(
-                                    t_name,
-                                    parsed_args,
-                                    timeout_seconds=self.tool_timeout_seconds,
+                            approved = True
+                            reject_feedback = ""
+
+                            if (
+                                tool_meta is not None
+                                and tool_meta.permission == PermissionLevel.REQUIRE_APPROVAL
+                            ):
+                                summary, preview = self.registry.build_approval_preview(
+                                    t_name, parsed_args
                                 )
-                            if loop_cnt == 2 and loop_note:
-                                output = output + loop_note
+                                approval_req = ApprovalRequestEvent(
+                                    approval_id=f"apr_{uuid.uuid4().hex[:10]}",
+                                    tool_call_id=t_call_id,
+                                    tool_name=t_name,
+                                    summary=summary,
+                                    preview=preview,
+                                )
+                                yield approval_req
+                                if on_approval_request is not None:
+                                    await on_approval_request(approval_req)
+                                decision = await handler(approval_req)
+                                approved = decision.approved
+                                reject_feedback = decision.feedback.strip()
+
+                            if not approved:
+                                status = "rejected"
+                                reason = reject_feedback or "Rejected by user"
+                                output = (
+                                    f"[APPROVAL_REJECTED] `{t_name}` rejected. Feedback: {reason}. "
+                                    "Adjust your plan accordingly and do not repeat this request."
+                                )
+                            else:
+                                with active_edit_context(session_id, assistant_msg_id, t_call_id):
+                                    status, output = await self.registry.execute_validated(
+                                        t_name,
+                                        parsed_args,
+                                        timeout_seconds=self.tool_timeout_seconds,
+                                    )
+                                if loop_cnt == 2 and loop_note:
+                                    output = output + loop_note
 
                     dur_ms = int((time.perf_counter() - t0) * 1000)
                     managed_output = await self._persist_tool_result(

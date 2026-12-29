@@ -9,7 +9,9 @@ A lightweight local coding agent workspace built with Python, `aiosqlite`, `Fast
 `forge-agent` runs an asynchronous tool-calling loop over a local directory with session persistence, parameter validation, and human approval for mutating actions.
 
 Core components:
-- **Runtime** (`runtime.py`): streaming OpenAI-compatible ReAct loop with fragmented `tool_calls` assembly, concurrent read-only tool execution, repeated-call loop detection, and step-limit fallback.
+- **Runtime** (`runtime.py`): streaming OpenAI-compatible ReAct loop with `plan` (read-only) and `agent` dual modes, fragmented `tool_calls` assembly, concurrent read-only tool execution, repeated-call loop detection, and step-limit fallback.
+- **Multi-Agent & Path Locking** (`multi_agent.py`): thread-isolated `explorer` (read-only parallel) and `worker` (path-scoped) sub-agents with an in-memory mailbox, coordinated by path-level concurrent write locks and exclusive command execution locks.
+- **Command Sandbox** (`sandbox.py`): secret-stripped environment with Windows native Job Object isolation (process-tree kill, memory/process limits), POSIX process-group isolation, and optional hardened Docker execution (`--network=none`, `--read-only`, `--pids-limit`).
 - **Context Manager** (`context.py`): calibrated token budget estimation, large tool output offloading to `.forge_data/scratch/`, stale tool output pruning, and turn-safe rolling compaction that preserves `tool_calls`/`tool` pairing.
 - **Tool Registry** (`tools/registry.py`): generates JSON Schemas from Python type annotations via Pydantic v2, validates arguments strictly (`extra="forbid"`), and formats validation errors back to the model.
 - **Workspace Tools** (`tools/workspace.py`): `read_file`, `grep_search`, `edit_file` (unique search/replace with unified diff preview), and `run_command` (subprocess with timeout), all confined to the workspace root.
@@ -38,7 +40,7 @@ Set `FORGE_API_KEY`, `FORGE_BASE_URL`, and `FORGE_MODEL` in `.env` (compatible w
 uv run forge --workspace /path/to/repo
 ```
 
-REPL commands: `/new`, `/sessions`, `/tools`, `/mcp`, `/skills`, `/evolve`, `/memory`, `/checkpoints`, `/rewind <id>`, `/fork <id>`, `/exit`.
+REPL commands: `/mode [plan|agent]`, `/subagents`, `/new`, `/sessions`, `/tools`, `/mcp`, `/skills`, `/evolve`, `/memory`, `/checkpoints`, `/rewind <id>`, `/fork <id>`, `/exit`.
 
 ### MCP Servers (Optional)
 
@@ -80,6 +82,7 @@ Endpoints:
 - `GET /api/v1/sessions`
 - `GET /api/v1/sessions/{session_id}/messages`
 - `GET /api/v1/sessions/{session_id}/tools`
+- `GET /api/v1/sessions/{session_id}/subagents`
 - `GET /api/v1/sessions/{session_id}/checkpoints`
 - `POST /api/v1/sessions/{session_id}/rewind`
 - `POST /api/v1/sessions/{session_id}/fork`
@@ -103,6 +106,8 @@ src/forge_agent/
 ├── context.py          # Token budget, output offloading, and safe compaction
 ├── events.py           # Typed event union shared by CLI and SSE
 ├── memory.py           # SQLite FTS5 + BM25 project memory store
+├── multi_agent.py      # Path-level RW locks and thread-isolated sub-agents
+├── sandbox.py          # Windows Job Object / POSIX / Docker command sandbox
 ├── skills.py           # Layered AGENTS.md, SKILL.md progressive loader & evolver
 ├── snapshots.py        # Pre-edit file snapshots and disk rollback
 ├── storage.py          # Async SQLite persistence with fork/rewind tree

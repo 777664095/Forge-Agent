@@ -4,6 +4,7 @@ import logging
 import sys
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -32,6 +33,11 @@ class Settings(BaseSettings):
     compact_trigger_ratio: float = Field(default=0.75, gt=0.2, lt=0.98)
     offload_threshold_chars: int = Field(default=4000, ge=500, le=50000)
     keep_recent_units: int = Field(default=4, ge=1, le=20)
+    sandbox_mode: Literal["auto", "native", "docker", "basic"] = "auto"
+    sandbox_memory_mb: int = Field(default=512, ge=64, le=8192)
+    sandbox_max_processes: int = Field(default=32, ge=4, le=512)
+    sandbox_docker_image: str = Field(default="python:3.12-slim")
+    sandbox_docker_network_none: bool = True
     log_level: str = Field(default="INFO")
 
     def resolved_workspace_root(self, override: str | Path | None = None) -> Path:
