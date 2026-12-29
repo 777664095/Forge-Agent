@@ -26,6 +26,7 @@ from .events import (
 )
 from .memory import MemoryStore, register_memory_tools
 from .runtime import AgentRuntime
+from .skills import SkillEvolver, SkillRegistry, WorkspaceInstructionsLoader, register_skill_tools
 from .snapshots import SnapshotManager, rewind_session_with_snapshots
 from .storage import SQLiteStorage
 from .tools import MCPClientManager, ToolRegistry, register_workspace_tools
@@ -36,7 +37,7 @@ console = Console()
 async def _terminal_approval_prompt(
     req: ApprovalRequestEvent, *, auto_approve: bool = False
 ) -> ApprovalDecision:
-    if req.tool_name == "edit_file" and req.preview.startswith("---"):
+    if req.tool_name in ("edit_file", "propose_skill") and req.preview.startswith("---"):
         body = Syntax(req.preview, "diff", theme="monokai", word_wrap=True)
     else:
         body = req.preview or "(empty)"
@@ -69,7 +70,7 @@ def _print_banner(workspace: Path, model: str, session_id: str, tools: list[str]
         f"[bold cyan]model[/bold cyan]    : {model}\n"
         f"[bold cyan]session[/bold cyan]  : {session_id}\n"
         f"[bold cyan]tools[/bold cyan]    : {', '.join(tools)}\n"
-        "[dim]commands : /new  /sessions  /tools  /mcp  /memory  /checkpoints  /rewind <id>  /fork <id>  /exit[/dim]"
+        "[dim]commands : /new  /sessions  /tools  /mcp  /skills  /evolve  /memory  /checkpoints  /rewind <id>  /fork <id>  /exit[/dim]"
     )
     console.print(Panel(info, title="[bold green]forge-agent[/bold green]", border_style="green"))
 
@@ -94,6 +95,10 @@ async def _run_repl(args: argparse.Namespace) -> None:
     await memory_store.initialize()
     snapshot_manager = SnapshotManager(storage.conn, workspace)
     await snapshot_manager.initialize()
+    instructions_loader = WorkspaceInstructionsLoader(workspace)
+    skill_registry = SkillRegistry(workspace)
+    skill_registry.discover()
+    skill_evolver = SkillEvolver(skill_registry)
 
     registry = ToolRegistry()
     register_workspace_tools(
@@ -103,6 +108,7 @@ async def _run_repl(args: argparse.Namespace) -> None:
         on_before_edit=snapshot_manager.capture_before_edit,
     )
     register_memory_tools(registry, memory_store)
+    register_skill_tools(registry, skill_registry)
 
     mcp_manager = MCPClientManager(workspace)
     await mcp_manager.load_from_config(settings.resolved_mcp_config_path(workspace), registry)
@@ -125,6 +131,8 @@ async def _run_repl(args: argparse.Namespace) -> None:
         tool_timeout_seconds=settings.tool_timeout_seconds,
         context_manager=context_manager,
         memory_store=memory_store,
+        instructions_loader=instructions_loader,
+        skill_registry=skill_registry,
     )
 
     try:
@@ -172,10 +180,57 @@ async def _run_repl(args: argparse.Namespace) -> None:
                 tbl = Table(title="Connected MCP Servers")
                 tbl.add_column("Server", style="cyan")
                 tbl.add_column("Transport")
+                tbl.add_column("Protocol")
                 tbl.add_column("Tools")
                 for srv in servers:
-                    tbl.add_row(srv.name, srv.transport, ", ".join(srv.tool_names))
+                    tbl.add_row(srv.name, srv.transport, srv.protocol_version, ", ".join(srv.tool_names))
                 console.print(tbl)
+                continue
+            if user_text == "/skills":
+                skills = skill_registry.discover()
+                if not skills:
+                    console.print("[dim]No skills found in .forge/skills/ or .agents/skills/.[/dim]")
+                    continue
+                tbl = Table(title="Discovered Agent Skills")
+                tbl.add_column("Name", style="cyan")
+                tbl.add_column("Source", style="dim")
+                tbl.add_column("Description")
+                for sk in skills:
+                    rel = sk.skill_file.relative_to(workspace).as_posix()
+                    tbl.add_row(sk.meta.name, rel, sk.meta.description[:90])
+                console.print(tbl)
+                continue
+            if user_text == "/evolve":
+                draft = await skill_evolver.draft_from_session(
+                    storage, session_id, client=client, model=model
+                )
+                if draft is None:
+                    console.print("[dim]No verified repair trajectory in current session to distill.[/dim]")
+                    continue
+                summary, preview = skill_registry.build_proposal_preview(
+                    name=draft.name,
+                    description=draft.description,
+                    body=draft.body,
+                    compatibility=draft.compatibility,
+                )
+                req = ApprovalRequestEvent(
+                    approval_id="cli_evolve",
+                    tool_call_id="cli_evolve",
+                    tool_name="propose_skill",
+                    summary=f"{summary} ({draft.evidence_summary})",
+                    preview=preview,
+                )
+                decision = await _terminal_approval_prompt(req, auto_approve=args.auto_approve)
+                if decision.approved:
+                    saved_path = skill_registry.save_skill(
+                        name=draft.name,
+                        description=draft.description,
+                        body=draft.body,
+                        compatibility=draft.compatibility,
+                    )
+                    console.print(f"[green]Saved skill `{draft.name}` -> {saved_path}[/green]")
+                else:
+                    console.print("[yellow]Skill draft discarded.[/yellow]")
                 continue
             if user_text == "/memory" or user_text.startswith("/memory "):
                 query = user_text[len("/memory") :].strip()
@@ -247,10 +302,57 @@ async def _run_repl(args: argparse.Namespace) -> None:
                 tbl = Table(title="Connected MCP Servers")
                 tbl.add_column("Server", style="cyan")
                 tbl.add_column("Transport")
+                tbl.add_column("Protocol")
                 tbl.add_column("Tools")
                 for srv in servers:
-                    tbl.add_row(srv.name, srv.transport, ", ".join(srv.tool_names))
+                    tbl.add_row(srv.name, srv.transport, srv.protocol_version, ", ".join(srv.tool_names))
                 console.print(tbl)
+                continue
+            if user_text == "/skills":
+                skills = skill_registry.discover()
+                if not skills:
+                    console.print("[dim]No skills found in .forge/skills/ or .agents/skills/.[/dim]")
+                    continue
+                tbl = Table(title="Discovered Agent Skills")
+                tbl.add_column("Name", style="cyan")
+                tbl.add_column("Source", style="dim")
+                tbl.add_column("Description")
+                for sk in skills:
+                    rel = sk.skill_file.relative_to(workspace).as_posix()
+                    tbl.add_row(sk.meta.name, rel, sk.meta.description[:90])
+                console.print(tbl)
+                continue
+            if user_text == "/evolve":
+                draft = await skill_evolver.draft_from_session(
+                    storage, session_id, client=client, model=model
+                )
+                if draft is None:
+                    console.print("[dim]No verified repair trajectory in current session to distill.[/dim]")
+                    continue
+                summary, preview = skill_registry.build_proposal_preview(
+                    name=draft.name,
+                    description=draft.description,
+                    body=draft.body,
+                    compatibility=draft.compatibility,
+                )
+                req = ApprovalRequestEvent(
+                    approval_id="cli_evolve",
+                    tool_call_id="cli_evolve",
+                    tool_name="propose_skill",
+                    summary=f"{summary} ({draft.evidence_summary})",
+                    preview=preview,
+                )
+                decision = await _terminal_approval_prompt(req, auto_approve=args.auto_approve)
+                if decision.approved:
+                    saved_path = skill_registry.save_skill(
+                        name=draft.name,
+                        description=draft.description,
+                        body=draft.body,
+                        compatibility=draft.compatibility,
+                    )
+                    console.print(f"[green]Saved skill `{draft.name}` -> {saved_path}[/green]")
+                else:
+                    console.print("[yellow]Skill draft discarded.[/yellow]")
                 continue
             if user_text == "/memory" or user_text.startswith("/memory "):
                 query = user_text[len("/memory") :].strip()

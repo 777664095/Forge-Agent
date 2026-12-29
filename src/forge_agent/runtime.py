@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
 from collections import Counter, deque
@@ -26,11 +27,14 @@ from .events import (
     ToolStartEvent,
 )
 from .memory import MemoryStore
+from .skills import SkillRegistry, WorkspaceInstructionsLoader
 from .snapshots import active_edit_context
 from .storage import SQLiteStorage
 from .tools.registry import PermissionLevel, ToolRegistry
 
 logger = logging.getLogger(__name__)
+
+_PATH_HINT_RE = re.compile(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+")
 
 ApprovalHandler = Callable[[ApprovalRequestEvent], Awaitable[ApprovalDecision]]
 
@@ -114,6 +118,8 @@ class AgentRuntime:
         tool_timeout_seconds: float = 20.0,
         context_manager: ContextManager | None = None,
         memory_store: MemoryStore | None = None,
+        instructions_loader: WorkspaceInstructionsLoader | None = None,
+        skill_registry: SkillRegistry | None = None,
     ) -> None:
         self.client = client
         self.model = model
@@ -124,16 +130,27 @@ class AgentRuntime:
         self.tool_timeout_seconds = tool_timeout_seconds
         self.context_manager = context_manager or ContextManager(self.workspace_root)
         self.memory_store = memory_store
+        self.instructions_loader = instructions_loader
+        self.skill_registry = skill_registry
 
-    def _build_system_prompt(self, memory_block: str = "") -> str:
-        prompt = (
-            f"{CORE_SYSTEM_PROMPT}\n"
-            f"Workspace root: `{self.workspace_root}`\n"
-            f"Available tools: {', '.join(self.registry.list_names())}"
-        )
-        if memory_block:
-            prompt = f"{prompt}\n\n{memory_block}"
-        return prompt
+    def _build_system_prompt(
+        self,
+        *,
+        instructions_block: str = "",
+        skills_block: str = "",
+        memory_block: str = "",
+    ) -> str:
+        sections = [
+            (
+                f"{CORE_SYSTEM_PROMPT}\n"
+                f"Workspace root: `{self.workspace_root}`\n"
+                f"Available tools: {', '.join(self.registry.list_names())}"
+            )
+        ]
+        for block in (instructions_block, skills_block, memory_block):
+            if block:
+                sections.append(block)
+        return "\n\n".join(sections)
 
     async def run_turn(
         self,
@@ -148,11 +165,31 @@ class AgentRuntime:
 
         await self.storage.append_message(session_id, "user", user_input)
         history = await self.storage.load_openai_messages(session_id)
-        memory_block = ""
-        if self.memory_store is not None:
-            memory_block = await self.memory_store.build_prompt_context(user_input, limit=5)
+        focus_paths = _PATH_HINT_RE.findall(user_input)
+        instructions_block = (
+            self.instructions_loader.build_prompt_block(focus_paths=focus_paths)
+            if self.instructions_loader is not None
+            else ""
+        )
+        skills_block = (
+            self.skill_registry.build_discovery_prompt_block()
+            if self.skill_registry is not None
+            else ""
+        )
+        memory_block = (
+            await self.memory_store.build_prompt_context(user_input, limit=5)
+            if self.memory_store is not None
+            else ""
+        )
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._build_system_prompt(memory_block)},
+            {
+                "role": "system",
+                "content": self._build_system_prompt(
+                    instructions_block=instructions_block,
+                    skills_block=skills_block,
+                    memory_block=memory_block,
+                ),
+            },
             *history,
         ]
 

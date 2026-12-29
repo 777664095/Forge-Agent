@@ -13,7 +13,8 @@ Core components:
 - **Context Manager** (`context.py`): calibrated token budget estimation, large tool output offloading to `.forge_data/scratch/`, stale tool output pruning, and turn-safe rolling compaction that preserves `tool_calls`/`tool` pairing.
 - **Tool Registry** (`tools/registry.py`): generates JSON Schemas from Python type annotations via Pydantic v2, validates arguments strictly (`extra="forbid"`), and formats validation errors back to the model.
 - **Workspace Tools** (`tools/workspace.py`): `read_file`, `grep_search`, `edit_file` (unique search/replace with unified diff preview), and `run_command` (subprocess with timeout), all confined to the workspace root.
-- **MCP Client** (`tools/mcp_client.py`): JSON-RPC 2.0 client over both `stdio` and `streamable_http` transports configured via `.forge/mcp.json`, registering discovered tools into `ToolRegistry` with namespace isolation and permission policies.
+- **MCP Client** (`tools/mcp_client.py`): dual-protocol JSON-RPC 2.0 client over `stdio` and `streamable_http` supporting both stateless MCP `2026-07-28` (`server/discover`, `_meta`, `Mcp-Method`/`Mcp-Name` gateway headers) and automatic fallback to stateful `2025-03-26`.
+- **Workspace Instructions & Skills** (`skills.py`): layered `AGENTS.md` (with `CLAUDE.md` fallback) discovery, `agentskills.io` `SKILL.md` 3-stage progressive disclosure (`load_skill`, `propose_skill`), and trajectory-based skill distillation (`/evolve`).
 - **Storage & Snapshots** (`storage.py`, `snapshots.py`): single-file SQLite (WAL mode) storing sessions, branched message trees (`parent_id` + `head_message_id`), tool execution logs, and pre-edit disk snapshots supporting `/fork` and `/rewind`.
 - **Project Memory** (`memory.py`): SQLite FTS5 + BM25 memory store with recency, confidence, and evidence reranking, exposed via `save_memory` / `search_memory` tools and automatic prompt recall.
 - **Interfaces** (`cli.py`, `server.py`): interactive terminal REPL and FastAPI SSE server (`/api/v1/sessions/{id}/chat/stream` + `/api/v1/approvals/{id}`).
@@ -37,7 +38,7 @@ Set `FORGE_API_KEY`, `FORGE_BASE_URL`, and `FORGE_MODEL` in `.env` (compatible w
 uv run forge --workspace /path/to/repo
 ```
 
-REPL commands: `/new`, `/sessions`, `/tools`, `/mcp`, `/memory`, `/checkpoints`, `/rewind <id>`, `/fork <id>`, `/exit`.
+REPL commands: `/new`, `/sessions`, `/tools`, `/mcp`, `/skills`, `/evolve`, `/memory`, `/checkpoints`, `/rewind <id>`, `/fork <id>`, `/exit`.
 
 ### MCP Servers (Optional)
 
@@ -73,6 +74,8 @@ uv run forge-server
 Endpoints:
 - `GET /api/v1/health`
 - `GET /api/v1/mcp/servers`
+- `GET /api/v1/skills`
+- `POST /api/v1/sessions/{session_id}/evolve-skill`
 - `POST /api/v1/sessions`
 - `GET /api/v1/sessions`
 - `GET /api/v1/sessions/{session_id}/messages`
@@ -100,6 +103,7 @@ src/forge_agent/
 ├── context.py          # Token budget, output offloading, and safe compaction
 ├── events.py           # Typed event union shared by CLI and SSE
 ├── memory.py           # SQLite FTS5 + BM25 project memory store
+├── skills.py           # Layered AGENTS.md, SKILL.md progressive loader & evolver
 ├── snapshots.py        # Pre-edit file snapshots and disk rollback
 ├── storage.py          # Async SQLite persistence with fork/rewind tree
 ├── runtime.py          # Streaming ReAct loop

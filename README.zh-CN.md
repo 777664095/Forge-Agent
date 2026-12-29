@@ -13,7 +13,8 @@
 - **上下文治理**（`context.py`）：支持动态校准的 Token 预算估算、超长工具输出落盘 `.forge_data/scratch/`、陈旧工具输出折叠以及按原子轮次切分的安全摘要压缩（不破坏 `tool_calls`/`tool` 配对）。
 - **工具注册表**（`tools/registry.py`）：基于 Pydantic v2 从 Python 类型注解自动导出 JSON Schema，执行严格参数校验（`extra="forbid"`），并将校验错误信息格式化回传给模型。
 - **工作区工具**（`tools/workspace.py`）：提供 `read_file`、`grep_search`、`edit_file`（唯一匹配局部替换与 Unified Diff 预览）和 `run_command`（带超时控制的子进程执行），所有路径操作严格限定在工作区根目录内。
-- **MCP 客户端**（`tools/mcp_client.py`）：基于 JSON-RPC 2.0 原生支持 `stdio` 与 `streamable_http` 双传输协议，通过 `.forge/mcp.json` 动态发现外部工具并以命名空间注册进 `ToolRegistry`，复用统一校验与审批流。
+- **MCP 客户端**（`tools/mcp_client.py`）：基于 JSON-RPC 2.0 原生支持 `stdio` 与 `streamable_http` 双传输，自动协商 **`2026-07-28` 无状态协议**（`server/discover`、`_meta`、`Mcp-Method`/`Mcp-Name` 路由头）并向下兼容 `2025-03-26` 有状态会话协议。
+- **项目规则与技能体系**（`skills.py`）：支持根目录及子目录分层 `AGENTS.md`（兼容 `CLAUDE.md`）发现、符合 `agentskills.io` 规范的 `SKILL.md` 三阶段渐进式披露（`load_skill` / `propose_skill`）以及基于验证修复轨迹的 Skill 自进化提炼（`/evolve`）。
 - **持久化与磁盘快照**（`storage.py`、`snapshots.py`）：基于单文件 SQLite（WAL 模式）保存会话、可分叉消息树（`parent_id` + `head_message_id`）、工具执行记录以及文件修改前快照，支持 `/fork` 分支与 `/rewind` 磁盘回退。
 - **项目记忆**（`memory.py`）：基于 SQLite FTS5 + BM25 召回项目记忆并按时效性、置信度与证据数重排，提供 `save_memory` / `search_memory` 工具与会话启动自动召回。
 - **交互入口**（`cli.py`、`server.py`）：提供终端交互 REPL 和 FastAPI SSE 服务（`/api/v1/sessions/{id}/chat/stream` + `/api/v1/approvals/{id}`）。
@@ -37,7 +38,7 @@ cp .env.example .env
 uv run forge --workspace /path/to/repo
 ```
 
-终端内置命令：`/new`、`/sessions`、`/tools`、`/mcp`、`/memory`、`/checkpoints`、`/rewind <id>`、`/fork <id>`、`/exit`。
+终端内置命令：`/new`、`/sessions`、`/tools`、`/mcp`、`/skills`、`/evolve`、`/memory`、`/checkpoints`、`/rewind <id>`、`/fork <id>`、`/exit`。
 
 ### 接入外部 MCP 服务（可选）
 
@@ -73,6 +74,8 @@ uv run forge-server
 主要接口：
 - `GET /api/v1/health`
 - `GET /api/v1/mcp/servers`
+- `GET /api/v1/skills`
+- `POST /api/v1/sessions/{session_id}/evolve-skill`
 - `POST /api/v1/sessions`
 - `GET /api/v1/sessions`
 - `GET /api/v1/sessions/{session_id}/messages`
@@ -100,6 +103,7 @@ src/forge_agent/
 ├── context.py          # Token 预算、大输出落盘与安全压缩
 ├── events.py           # CLI 与 SSE 共用的事件类型定义
 ├── memory.py           # SQLite FTS5 + BM25 项目记忆库
+├── skills.py           # 分层 AGENTS.md、SKILL.md 渐进加载与轨迹自进化
 ├── snapshots.py        # 写前文件快照与磁盘回滚
 ├── storage.py          # 异步 SQLite 持久化与分支消息树
 ├── runtime.py          # 流式 ReAct 循环

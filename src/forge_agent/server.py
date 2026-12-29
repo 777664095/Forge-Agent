@@ -16,6 +16,7 @@ from .context import ContextManager
 from .events import ApprovalDecision, ApprovalRequestEvent, ErrorEvent
 from .memory import MemoryCategory, MemoryStore, register_memory_tools
 from .runtime import AgentRuntime
+from .skills import SkillEvolver, SkillRegistry, WorkspaceInstructionsLoader, register_skill_tools
 from .snapshots import SnapshotManager, rewind_session_with_snapshots
 from .storage import SQLiteStorage
 from .tools import MCPClientManager, ToolRegistry, register_workspace_tools
@@ -53,6 +54,10 @@ class UpsertMemoryRequest(BaseModel):
     confidence: float = Field(default=0.85, ge=0.1, le=1.0)
 
 
+class EvolveSkillRequest(BaseModel):
+    apply: bool = False
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
@@ -68,6 +73,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await memory_store.initialize()
     snapshot_manager = SnapshotManager(storage.conn, workspace)
     await snapshot_manager.initialize()
+    instructions_loader = WorkspaceInstructionsLoader(workspace)
+    skill_registry = SkillRegistry(workspace)
+    skill_registry.discover()
+    skill_evolver = SkillEvolver(skill_registry)
 
     registry = ToolRegistry()
     register_workspace_tools(
@@ -77,6 +86,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         on_before_edit=snapshot_manager.capture_before_edit,
     )
     register_memory_tools(registry, memory_store)
+    register_skill_tools(registry, skill_registry)
 
     mcp_manager = MCPClientManager(workspace)
     await mcp_manager.load_from_config(settings.resolved_mcp_config_path(workspace), registry)
@@ -102,6 +112,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         tool_timeout_seconds=settings.tool_timeout_seconds,
         context_manager=context_manager,
         memory_store=memory_store,
+        instructions_loader=instructions_loader,
+        skill_registry=skill_registry,
     )
 
     app.state.settings = settings
@@ -109,6 +121,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.storage = storage
     app.state.memory_store = memory_store
     app.state.snapshots = snapshot_manager
+    app.state.instructions_loader = instructions_loader
+    app.state.skill_registry = skill_registry
+    app.state.skill_evolver = skill_evolver
     app.state.registry = registry
     app.state.mcp_manager = mcp_manager
     app.state.client = client
@@ -150,9 +165,76 @@ async def health_check(request: Request) -> dict[str, Any]:
 async def list_mcp_servers(request: Request) -> list[dict[str, Any]]:
     mcp_manager: MCPClientManager = request.app.state.mcp_manager
     return [
-        {"name": s.name, "transport": s.transport, "tools": s.tool_names}
+        {
+            "name": s.name,
+            "transport": s.transport,
+            "protocol_version": s.protocol_version,
+            "tools": s.tool_names,
+            "instructions": s.instructions,
+        }
         for s in mcp_manager.connected_servers
     ]
+
+
+@app.get("/api/v1/skills")
+async def list_skills(request: Request) -> list[dict[str, Any]]:
+    skill_registry: SkillRegistry = request.app.state.skill_registry
+    workspace = request.app.state.workspace
+    return [
+        {
+            "name": s.meta.name,
+            "description": s.meta.description,
+            "compatibility": s.meta.compatibility,
+            "source": s.skill_file.relative_to(workspace).as_posix(),
+            "bundled_files": s.bundled_files,
+        }
+        for s in skill_registry.discover()
+    ]
+
+
+@app.post("/api/v1/sessions/{session_id}/evolve-skill")
+async def evolve_skill(
+    session_id: str, body: EvolveSkillRequest, request: Request
+) -> dict[str, Any]:
+    storage: SQLiteStorage = request.app.state.storage
+    if await storage.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+
+    evolver: SkillEvolver = request.app.state.skill_evolver
+    skill_registry: SkillRegistry = request.app.state.skill_registry
+    settings = request.app.state.settings
+    draft = await evolver.draft_from_session(
+        storage,
+        session_id,
+        client=request.app.state.client,
+        model=settings.model,
+    )
+    if draft is None:
+        return {"triggered": False, "draft": None}
+
+    _, preview = skill_registry.build_proposal_preview(
+        name=draft.name,
+        description=draft.description,
+        body=draft.body,
+        compatibility=draft.compatibility,
+    )
+    saved_path: str | None = None
+    if body.apply:
+        saved = skill_registry.save_skill(
+            name=draft.name,
+            description=draft.description,
+            body=draft.body,
+            compatibility=draft.compatibility,
+        )
+        saved_path = saved.relative_to(request.app.state.workspace).as_posix()
+
+    return {
+        "triggered": True,
+        "applied": body.apply,
+        "saved_path": saved_path,
+        "draft": draft.model_dump(),
+        "preview": preview,
+    }
 
 
 @app.post("/api/v1/sessions")

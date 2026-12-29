@@ -17,7 +17,11 @@ from .registry import PermissionLevel, ToolRegistry
 
 logger = logging.getLogger(__name__)
 
-MCP_PROTOCOL_VERSION = "2025-03-26"
+MCP_STATELESS_VERSION = "2026-07-28"
+MCP_LEGACY_VERSION = "2025-03-26"
+MCP_PROTOCOL_VERSION = MCP_STATELESS_VERSION
+MCP_CLIENT_INFO = {"name": "forge-agent", "version": "0.1.0"}
+
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
@@ -32,6 +36,7 @@ class StdioMCPServerConfig(BaseModel):
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
     cwd: str | None = None
+    protocol_mode: Literal["auto", "stateless_2026", "stateful_2025"] = "auto"
     permission: Literal["auto", "read_only", "require_approval"] = "auto"
     timeout_seconds: float = Field(default=30.0, gt=0, le=300.0)
     enabled: bool = True
@@ -41,6 +46,7 @@ class StreamableHTTPMCPServerConfig(BaseModel):
     transport: Literal["streamable_http"] = "streamable_http"
     url: str = Field(..., min_length=1)
     headers: dict[str, str] = Field(default_factory=dict)
+    protocol_mode: Literal["auto", "stateless_2026", "stateful_2025"] = "auto"
     permission: Literal["auto", "read_only", "require_approval"] = "auto"
     timeout_seconds: float = Field(default=30.0, gt=0, le=300.0)
     enabled: bool = True
@@ -60,14 +66,35 @@ class MCPConfigFile(BaseModel):
 class ConnectedMCPServer:
     name: str
     transport: str
+    protocol_version: str
     tool_names: list[str]
+    instructions: str = ""
 
 
 class _MCPTransport(Protocol):
+    stateless_version: str | None
+
     async def start(self) -> None: ...
     async def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]: ...
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None: ...
     async def close(self) -> None: ...
+
+
+def _build_stateless_meta(version: str = MCP_STATELESS_VERSION) -> dict[str, Any]:
+    return {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientInfo": MCP_CLIENT_INFO,
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+
+
+def _attach_stateless_meta(
+    params: dict[str, Any] | None, version: str
+) -> dict[str, Any]:
+    merged = dict(params or {})
+    existing_meta = dict(merged.get("_meta") or {}) if isinstance(merged.get("_meta"), dict) else {}
+    merged["_meta"] = {**_build_stateless_meta(version), **existing_meta}
+    return merged
 
 
 def _expand_env(value: str) -> str:
@@ -130,6 +157,7 @@ class StdioMCPConnection:
     def __init__(self, config: StdioMCPServerConfig, workspace_root: Path) -> None:
         self.config = config
         self.workspace_root = workspace_root.resolve()
+        self.stateless_version: str | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -218,9 +246,14 @@ class StdioMCPConnection:
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[req_id] = fut
 
+        effective_params = (
+            _attach_stateless_meta(params, self.stateless_version)
+            if self.stateless_version
+            else params
+        )
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
-        if params is not None:
-            payload["params"] = params
+        if effective_params is not None:
+            payload["params"] = effective_params
 
         await self._send_json(payload)
         try:
@@ -284,6 +317,7 @@ class StreamableHTTPMCPConnection:
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.config = config
+        self.stateless_version: str | None = None
         self._external_client = http_client is not None
         self._client = http_client
         self._session_id: str | None = None
@@ -299,15 +333,26 @@ class StreamableHTTPMCPConnection:
             )
             self._client = httpx.AsyncClient(timeout=timeout)
 
-    def _build_headers(self) -> dict[str, str]:
+    def _build_headers(
+        self,
+        *,
+        method: str | None = None,
+        params: dict[str, Any] | None = None,
+        include_routing_headers: bool = False,
+    ) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
         for k, v in self.config.headers.items():
             headers[k] = _expand_env(v)
-        if self._session_id:
+        if self._session_id and not self.stateless_version:
             headers["Mcp-Session-Id"] = self._session_id
+        # MCP 2026-07-28 gateway routing headers allow proxies to inspect method/tool without JSON parsing.
+        if (self.stateless_version or include_routing_headers) and method:
+            headers["Mcp-Method"] = method
+            if method == "tools/call" and isinstance(params, dict) and params.get("name"):
+                headers["Mcp-Name"] = str(params["name"])
         return headers
 
     @staticmethod
@@ -344,20 +389,30 @@ class StreamableHTTPMCPConnection:
 
         self._next_id += 1
         req_id = self._next_id
+        effective_params = (
+            _attach_stateless_meta(params, self.stateless_version)
+            if self.stateless_version
+            else params
+        )
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
-        if params is not None:
-            payload["params"] = params
+        if effective_params is not None:
+            payload["params"] = effective_params
 
         resp = await self._client.post(
             self.config.url,
             json=payload,
-            headers=self._build_headers(),
+            headers=self._build_headers(
+                method=method,
+                params=effective_params,
+                include_routing_headers=(method == "server/discover"),
+            ),
         )
         resp.raise_for_status()
 
-        session_header = resp.headers.get("mcp-session-id")
-        if session_header:
-            self._session_id = session_header
+        if not self.stateless_version:
+            session_header = resp.headers.get("mcp-session-id")
+            if session_header:
+                self._session_id = session_header
 
         content_type = resp.headers.get("content-type", "").lower()
         if "text/event-stream" in content_type:
@@ -381,7 +436,7 @@ class StreamableHTTPMCPConnection:
         resp = await self._client.post(
             self.config.url,
             json=payload,
-            headers=self._build_headers(),
+            headers=self._build_headers(method=method, params=params),
         )
         if resp.status_code not in (200, 202, 204):
             resp.raise_for_status()
@@ -389,7 +444,7 @@ class StreamableHTTPMCPConnection:
     async def close(self) -> None:
         if self._client is None:
             return
-        if self._session_id:
+        if self._session_id and not self.stateless_version:
             try:
                 await self._client.delete(self.config.url, headers=self._build_headers())
             except Exception:
@@ -410,6 +465,46 @@ class MCPClientManager:
     def connected_servers(self) -> list[ConnectedMCPServer]:
         return list(self._servers)
 
+    async def _negotiate_protocol(
+        self, transport: _MCPTransport, mode: Literal["auto", "stateless_2026", "stateful_2025"]
+    ) -> tuple[str, str]:
+        if mode in ("auto", "stateless_2026"):
+            try:
+                discover_res = await transport.request(
+                    "server/discover",
+                    {"_meta": _build_stateless_meta(MCP_STATELESS_VERSION)},
+                )
+                supported = discover_res.get("supportedVersions")
+                if (
+                    isinstance(supported, list) and MCP_STATELESS_VERSION in supported
+                ) or discover_res.get("resultType") == "complete":
+                    transport.stateless_version = MCP_STATELESS_VERSION
+                    instructions = str(discover_res.get("instructions") or "").strip()
+                    return MCP_STATELESS_VERSION, instructions
+                if mode == "stateless_2026":
+                    raise MCPProtocolError(
+                        f"Server does not advertise {MCP_STATELESS_VERSION}: {supported!r}"
+                    )
+            except Exception as exc:
+                if mode == "stateless_2026":
+                    raise
+                logger.debug("server/discover unsupported, falling back to %s: %s", MCP_LEGACY_VERSION, exc)
+
+        # Legacy 2025-03-26 stateful initialization handshake.
+        transport.stateless_version = None
+        init_res = await transport.request(
+            "initialize",
+            {
+                "protocolVersion": MCP_LEGACY_VERSION,
+                "capabilities": {},
+                "clientInfo": MCP_CLIENT_INFO,
+            },
+        )
+        await transport.notify("notifications/initialized")
+        instructions = str(init_res.get("instructions") or "").strip()
+        negotiated = str(init_res.get("protocolVersion") or MCP_LEGACY_VERSION)
+        return negotiated, instructions
+
     async def connect_server(
         self,
         server_name: str,
@@ -427,15 +522,9 @@ class MCPClientManager:
         await transport.start()
         self._stack.push_async_callback(transport.close)
 
-        await transport.request(
-            "initialize",
-            {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "forge-agent", "version": "0.1.0"},
-            },
+        protocol_version, server_instructions = await self._negotiate_protocol(
+            transport, config.protocol_mode
         )
-        await transport.notify("notifications/initialized")
 
         discovered_tools: list[dict[str, Any]] = []
         cursor: str | None = None
@@ -497,13 +586,16 @@ class MCPClientManager:
         info = ConnectedMCPServer(
             name=server_name,
             transport=config.transport,
+            protocol_version=protocol_version,
             tool_names=registered_names,
+            instructions=server_instructions,
         )
         self._servers.append(info)
         logger.info(
-            "Connected MCP server `%s` (%s) with %d tools",
+            "Connected MCP server `%s` (%s, protocol=%s) with %d tools",
             server_name,
             config.transport,
+            protocol_version,
             len(registered_names),
         )
         return info
