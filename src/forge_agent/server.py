@@ -3,11 +3,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
@@ -177,9 +178,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="forge-agent", version="0.1.0", lifespan=lifespan)
 
+_WEB_INDEX_PATH = Path(__file__).resolve().parent / "web" / "index.html"
+
 
 def _format_sse(event_name: str, payload_json: str) -> str:
     return f"event: {event_name}\ndata: {payload_json}\n\n"
+
+
+@app.get("/", response_class=HTMLResponse)
+async def web_console() -> HTMLResponse:
+    if not _WEB_INDEX_PATH.exists():
+        raise HTTPException(status_code=404, detail="Web console asset not found")
+    return HTMLResponse(content=_WEB_INDEX_PATH.read_text(encoding="utf-8"))
 
 
 @app.get("/api/v1/health")
@@ -187,6 +197,7 @@ async def health_check(request: Request) -> dict[str, Any]:
     mcp_manager: MCPClientManager = request.app.state.mcp_manager
     return {
         "status": "ok",
+        "model": request.app.state.settings.model,
         "workspace": str(request.app.state.workspace),
         "sandbox_backend": request.app.state.sandbox.resolved_backend(),
         "tools": request.app.state.registry.list_names(),

@@ -19,7 +19,8 @@
 - **项目规则与技能体系**（`skills.py`）：支持根目录及子目录分层 `AGENTS.md`（兼容 `CLAUDE.md`）发现、符合 `agentskills.io` 规范的 `SKILL.md` 三阶段渐进式披露（`load_skill` / `propose_skill`）以及基于验证修复轨迹的 Skill 自进化提炼（`/evolve`）。
 - **持久化与磁盘快照**（`storage.py`、`snapshots.py`）：基于单文件 SQLite（WAL 模式）保存会话、可分叉消息树（`parent_id` + `head_message_id`）、工具执行记录以及文件修改前快照，支持 `/fork` 分支与 `/rewind` 磁盘回退。
 - **项目记忆**（`memory.py`）：基于 SQLite FTS5 + BM25 召回项目记忆并按时效性、置信度与证据数重排，提供 `save_memory` / `search_memory` 工具与会话启动自动召回。
-- **交互入口**（`cli.py`、`server.py`）：提供终端交互 REPL 和 FastAPI SSE 服务（`/api/v1/sessions/{id}/chat/stream` + `/api/v1/approvals/{id}`）。
+- **自动化评测套件**（`evals.py`、`eval/tasks.jsonl`）：按任务创建隔离临时工作区，支持离线 `mock` 回归与 `live` 真实模型跑分，输出 Pass@1、平均步数、Token 消耗、耗时、工具报错自愈率以及 JSON/Markdown 基线对比报表。
+- **交互入口**（`cli.py`、`server.py`、`web/index.html`）：提供终端交互 REPL、FastAPI SSE 服务（`/api/v1/sessions/{id}/chat/stream` + `/api/v1/approvals/{id}`）以及 `GET /` 零构建浏览器控制台。
 
 ## 环境准备
 
@@ -67,13 +68,16 @@ uv run forge --workspace /path/to/repo
 }
 ```
 
-### HTTP / SSE 服务
+### HTTP / SSE 服务与 Web 控制台
 
 ```bash
 uv run forge-server
 ```
 
+启动后浏览器访问 `http://127.0.0.1:8000/` 即可使用内置 Web 控制台（支持实时 SSE 流式渲染、高危工具 Unified Diff 审批抽屉、`agent`/`plan` 模式切换、Checkpoint 一键 Fork/Rewind 以及 Sub-Agent/Skills/MCP/Memory 侧边栏巡检）。
+
 主要接口：
+- `GET /`（Web 控制台）
 - `GET /api/v1/health`
 - `GET /api/v1/mcp/servers`
 - `GET /api/v1/skills`
@@ -89,6 +93,21 @@ uv run forge-server
 - `GET /api/v1/memories` / `POST /api/v1/memories`
 - `POST /api/v1/sessions/{session_id}/chat/stream`
 - `POST /api/v1/approvals/{approval_id}`
+
+## 量化评测
+
+支持离线 `mock` 回归跑分与基于 `.env` 真实模型的 `live` 基准评测：
+
+```bash
+# 离线回归评测（无需 API Key）
+uv run forge-eval --mode mock
+
+# 使用 .env 中配置的模型执行真实评测
+uv run forge-eval --mode live
+
+# 与历史基线报告做 A/B 对比
+uv run forge-eval --mode live --compare eval/reports/<baseline>.json
+```
 
 ## 测试
 
@@ -113,9 +132,14 @@ src/forge_agent/
 ├── storage.py          # 异步 SQLite 持久化与分支消息树
 ├── runtime.py          # 流式 ReAct 循环
 ├── cli.py              # Rich 终端客户端
-├── server.py           # FastAPI SSE 服务
+├── evals.py            # 基准评测引擎与 JSON/Markdown 报表生成
+├── server.py           # FastAPI SSE 服务与 Web 控制台托管
+├── web/
+│   └── index.html      # 零构建浏览器控制台（SSE 流与 Diff 审批界面）
 └── tools/
     ├── mcp_client.py   # MCP JSON-RPC 2.0 客户端（stdio 与 Streamable HTTP）
     ├── registry.py     # Schema 导出、参数校验与执行封装
     └── workspace.py    # 工作区受限工具集
+eval/
+└── tasks.jsonl         # 内置 JSONL 基准评测任务集
 ```

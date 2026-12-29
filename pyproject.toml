@@ -24,6 +24,7 @@ dev = [
 [project.scripts]
 forge = "forge_agent.cli:main"
 forge-server = "forge_agent.server:main"
+forge-eval = "forge_agent.evals:main"
 
 [build-system]
 requires = ["hatchling"]

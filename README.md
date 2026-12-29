@@ -19,7 +19,8 @@ Core components:
 - **Workspace Instructions & Skills** (`skills.py`): layered `AGENTS.md` (with `CLAUDE.md` fallback) discovery, `agentskills.io` `SKILL.md` 3-stage progressive disclosure (`load_skill`, `propose_skill`), and trajectory-based skill distillation (`/evolve`).
 - **Storage & Snapshots** (`storage.py`, `snapshots.py`): single-file SQLite (WAL mode) storing sessions, branched message trees (`parent_id` + `head_message_id`), tool execution logs, and pre-edit disk snapshots supporting `/fork` and `/rewind`.
 - **Project Memory** (`memory.py`): SQLite FTS5 + BM25 memory store with recency, confidence, and evidence reranking, exposed via `save_memory` / `search_memory` tools and automatic prompt recall.
-- **Interfaces** (`cli.py`, `server.py`): interactive terminal REPL and FastAPI SSE server (`/api/v1/sessions/{id}/chat/stream` + `/api/v1/approvals/{id}`).
+- **Evaluation Harness** (`evals.py`, `eval/tasks.jsonl`): isolated per-task workspace runner supporting offline `mock` regression and `live` LLM benchmarking with Pass@1, step/token/latency metrics, tool error recovery rate, and JSON/Markdown A/B comparison reports.
+- **Interfaces** (`cli.py`, `server.py`, `web/index.html`): interactive terminal REPL, FastAPI SSE server (`/api/v1/sessions/{id}/chat/stream` + `/api/v1/approvals/{id}`), and a zero-build browser console served at `GET /`.
 
 ## Setup
 
@@ -67,13 +68,16 @@ Create `.forge/mcp.json` in your workspace to attach external MCP servers over `
 }
 ```
 
-### HTTP / SSE Server
+### HTTP / SSE Server & Web Console
 
 ```bash
 uv run forge-server
 ```
 
+Open `http://127.0.0.1:8000/` in your browser for the built-in web console (live SSE streaming, unified diff approval drawer, `agent`/`plan` toggle, checkpoint fork/rewind, and sub-agent/skill/MCP inspectors).
+
 Endpoints:
+- `GET /` (Web Console)
 - `GET /api/v1/health`
 - `GET /api/v1/mcp/servers`
 - `GET /api/v1/skills`
@@ -89,6 +93,21 @@ Endpoints:
 - `GET /api/v1/memories` / `POST /api/v1/memories`
 - `POST /api/v1/sessions/{session_id}/chat/stream`
 - `POST /api/v1/approvals/{approval_id}`
+
+## Benchmarks
+
+Run the built-in 6-task suite offline (deterministic mock regression) or against your configured live LLM:
+
+```bash
+# Offline regression benchmark (no API key required)
+uv run forge-eval --mode mock
+
+# Live LLM benchmark using FORGE_API_KEY / FORGE_MODEL in .env
+uv run forge-eval --mode live
+
+# Compare against a previous baseline report
+uv run forge-eval --mode live --compare eval/reports/<baseline>.json
+```
 
 ## Tests
 
@@ -113,9 +132,14 @@ src/forge_agent/
 ├── storage.py          # Async SQLite persistence with fork/rewind tree
 ├── runtime.py          # Streaming ReAct loop
 ├── cli.py              # Rich terminal client
-├── server.py           # FastAPI SSE server
+├── evals.py            # Benchmark runner and JSON/Markdown report generator
+├── server.py           # FastAPI SSE server and web console host
+├── web/
+│   └── index.html      # Zero-build browser console (SSE + Diff approval UI)
 └── tools/
     ├── mcp_client.py   # MCP JSON-RPC 2.0 client (stdio & Streamable HTTP)
     ├── registry.py     # Schema export, validation, execution wrapper
     └── workspace.py    # Sandboxed workspace tools
+eval/
+└── tasks.jsonl         # Built-in JSONL benchmark task suite
 ```

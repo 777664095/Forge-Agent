@@ -15,3 +15,4 @@ build/
 *.db-wal
 *.db-shm
 logs/
+eval/reports/
