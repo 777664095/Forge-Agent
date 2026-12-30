@@ -18,8 +18,9 @@ from forge_agent.evals import (
     save_eval_report,
     verify_suite_environment,
 )
-from forge_agent.harbor_agent import ForgeHarborAgent
+from forge_agent.harbor_agent import ForgeHarborAgent, register_harbor_container_tools
 from forge_agent.server import app, lifespan
+from forge_agent.tools import ToolRegistry
 
 
 async def test_eval_suite_mock_end_to_end_and_ab_report(tmp_path: Path) -> None:
@@ -303,4 +304,37 @@ async def test_harbor_agent_container_tools_context_and_trace(tmp_path: Path) ->
     assert "tool_end" in event_types
     assert "done" in event_types
     assert "trial_end" in event_types
+
+    # Verify host-side offloaded scratch files can be read cleanly without hitting container exec.
+    scratch_dir = logs_dir / "forge_state" / ".forge_data" / "scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    (scratch_dir / "call_big.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+
+    scratch_reg = ToolRegistry()
+    register_harbor_container_tools(scratch_reg, env, host_state_dir=logs_dir / "forge_state")
+    before_cmds = len(env.commands)
+    st, out = await scratch_reg.execute_validated(
+        "read_file",
+        {"path": ".forge_data/scratch/call_big.txt", "start_line": 2, "end_line": 3},
+    )
+    assert st == "success"
+    assert "2 | beta" in out
+    assert "3 | gamma" in out
+    assert len(env.commands) == before_cmds
+
+    # Container-prefixed scratch paths (e.g. /app/repo/.forge_data/scratch/...) must also resolve cleanly.
+    st_pref, out_pref = await scratch_reg.execute_validated(
+        "read_file",
+        {"path": "/app/dclm/.forge_data/scratch/call_big.txt", "start_line": 1, "end_line": 2},
+    )
+    assert st_pref == "success"
+    assert "1 | alpha" in out_pref
+    assert len(env.commands) == before_cmds
+
+    st_esc, out_esc = await scratch_reg.execute_validated(
+        "read_file",
+        {"path": ".forge_data/scratch/../../secret.txt"},
+    )
+    assert st_esc == "success"
+    assert "[ACCESS_DENIED]" in out_esc
 

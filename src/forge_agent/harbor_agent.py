@@ -32,7 +32,10 @@ from .tools.registry import PermissionLevel, ToolRegistry
 
 try:
     from harbor.agents.base import BaseAgent as _HarborBaseAgent
+    from harbor.agents.capabilities import AgentCapabilities as _HarborCapabilities
 except ImportError:
+    _HarborCapabilities = None  # type: ignore[assignment]
+
     class _HarborBaseAgent:  # type: ignore[no-redef]
         """Fallback base class when optional `harbor` package is not installed."""
 
@@ -84,16 +87,22 @@ def register_harbor_container_tools(
     registry: ToolRegistry,
     environment: Any,
     *,
+    host_state_dir: Path | None = None,
     max_output_chars: int = 12000,
-    default_timeout_sec: int = 60,
+    default_timeout_sec: int = 180,
 ) -> None:
     """Register container-bridged tools that operate exclusively via Harbor's BaseEnvironment.exec."""
+    scratch_root = (
+        (host_state_dir / ".forge_data" / "scratch").resolve()
+        if host_state_dir is not None
+        else None
+    )
 
     @registry.register(name="run_command", permission=PermissionLevel.REQUIRE_APPROVAL)
     async def run_command(
         command: Annotated[str, Field(min_length=1, description="Shell command to execute inside the container")],
         cwd: Annotated[str | None, Field(description="Optional working directory inside the container")] = None,
-        timeout_sec: Annotated[int, Field(ge=1, le=300, description="Timeout in seconds")] = default_timeout_sec,
+        timeout_sec: Annotated[int, Field(ge=1, le=600, description="Timeout in seconds")] = default_timeout_sec,
     ) -> str:
         """Execute a shell command inside the isolated benchmark container and return exit code, stdout, and stderr."""
         res = await environment.exec(command=command, cwd=cwd, timeout_sec=timeout_sec)
@@ -115,6 +124,29 @@ def register_harbor_container_tools(
         """Read a line range from a text file inside the container with line numbers."""
         if end_line < start_line:
             return "[INVALID_RANGE] end_line must be >= start_line"
+
+        # Serve host-side offloaded tool outputs seamlessly even when prefixed with a container cwd.
+        normalized = path.replace("\\", "/")
+        scratch_marker = ".forge_data/scratch/"
+        if scratch_root is not None and (
+            normalized.startswith(scratch_marker) or f"/{scratch_marker}" in normalized
+        ):
+            rel_inside = normalized.split(scratch_marker, 1)[1]
+            candidate = (scratch_root / rel_inside).resolve()
+            if not candidate.is_relative_to(scratch_root):
+                return f"[ACCESS_DENIED] Path escapes scratch directory: `{path}`"
+            if not candidate.is_file():
+                return f"[FILE_NOT_FOUND] `{path}`"
+            all_lines = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
+            total_lines = len(all_lines)
+            slice_lines = all_lines[start_line - 1 : end_line]
+            numbered = [
+                f"{idx:4d} | {line}" for idx, line in enumerate(slice_lines, start=start_line)
+            ]
+            header = f"File: {path} (lines {start_line}-{min(end_line, total_lines)} of {total_lines})"
+            body = "\n".join(numbered) if numbered else "(empty range)"
+            return _truncate_text(f"{header}\n{body}", max_output_chars)
+
         quoted = shlex.quote(path)
         cmd = (
             f"if [ ! -e {quoted} ]; then echo '[FILE_NOT_FOUND]'; exit 0; fi; "
@@ -197,6 +229,9 @@ def register_harbor_container_tools(
 class ForgeHarborAgent(_HarborBaseAgent):
     """Harbor external agent adapter running Forge Agent's ReAct runtime against Harbor containers."""
 
+    if _HarborCapabilities is not None:
+        capabilities = _HarborCapabilities(reasoning_effort=True)
+
     def __init__(
         self,
         logs_dir: Path,
@@ -204,9 +239,9 @@ class ForgeHarborAgent(_HarborBaseAgent):
         logger: logging.Logger | None = None,
         *,
         max_steps: int = 30,
-        tool_timeout_seconds: float = 60.0,
+        tool_timeout_seconds: float = 180.0,
         max_output_chars: int = 12000,
-        context_token_budget: int = 48000,
+        context_token_budget: int = 64000,
         reasoning_effort: str | None = None,
         effort: str | None = None,
         env_file: str | None = None,
@@ -308,6 +343,7 @@ class ForgeHarborAgent(_HarborBaseAgent):
             register_harbor_container_tools(
                 registry,
                 environment,
+                host_state_dir=state_dir,
                 max_output_chars=self.max_output_chars,
                 default_timeout_sec=int(self.tool_timeout_seconds),
             )
@@ -332,7 +368,14 @@ class ForgeHarborAgent(_HarborBaseAgent):
 
             container_prompt = (
                 f"Container working directory: `{self._container_cwd}`.\n"
-                "All tools operate directly inside this isolated Linux container.\n\n"
+                "All tools operate directly inside this isolated Linux container.\n"
+                "Execution discipline:\n"
+                "1. Verify before finishing: run a real script or test inside the container covering "
+                "all stated requirements, edge cases, concurrency bounds, and preference/tie-breaker rules.\n"
+                "2. Compute programmatically: for scheduling, parsing, or data aggregation, write a short "
+                "script to check all candidates and constraints rather than computing by hand.\n"
+                "3. Keep changes scoped: do not rewrite Git commit history unless the task explicitly requires it.\n"
+                "4. Large tool outputs offloaded to `.forge_data/scratch/*.txt` can be inspected via `read_file`.\n\n"
                 f"Task instruction:\n{instruction}"
             )
 
