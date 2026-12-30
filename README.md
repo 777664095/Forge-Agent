@@ -96,17 +96,34 @@ Endpoints:
 
 ## Benchmarks
 
-Run the built-in 6-task suite offline (deterministic mock regression) or against your configured live LLM:
+### Local Benchmark Suites (`eval/tasks.jsonl` & `eval/hard_tasks.jsonl`)
+
+Run the smoke suite (`eval/tasks.jsonl`) or the hidden-test hard suite (`eval/hard_tasks.jsonl`) offline or against your configured live LLM:
 
 ```bash
-# Offline regression benchmark (no API key required)
-uv run forge-eval --mode mock
+# Verify unmodified workspaces fail and oracle patches pass on hidden grading tests
+uv run python -m forge_agent.evals --tasks eval/hard_tasks.jsonl --verify-env
 
-# Live LLM benchmark using FORGE_API_KEY / FORGE_MODEL in .env
-uv run forge-eval --mode live
+# Offline regression benchmark (no API key required)
+uv run python -m forge_agent.evals --mode mock
+
+# Live LLM benchmark with multi-round stability (--repeat 3)
+uv run python -m forge_agent.evals --tasks eval/hard_tasks.jsonl --mode live --repeat 3
 
 # Compare against a previous baseline report
-uv run forge-eval --mode live --compare eval/reports/<baseline>.json
+uv run python -m forge_agent.evals --tasks eval/hard_tasks.jsonl --mode live --repeat 3 --compare eval/reports/<baseline>.json
+```
+
+### Official Terminal-Bench 2.0 via Harbor (Docker Desktop Required)
+
+`forge_agent.harbor_agent:ForgeHarborAgent` adapts `AgentRuntime` to Harbor's external `BaseAgent` contract (container-bridged tools, isolated per-trial state, token reporting, and `forge-trace.jsonl` export):
+
+```powershell
+# Install Harbor CLI in an isolated uv tool environment with editable forge-agent
+uv tool install harbor --python 3.12 --with-editable .
+
+# Run an official Terminal-Bench 2.0 task in Docker
+harbor run -d terminal-bench@2.0 -t <task-name> -a forge_agent.harbor_agent:ForgeHarborAgent -m openai/<your-model> --ak env_file="$PWD\.env"
 ```
 
 ## Tests
@@ -132,7 +149,8 @@ src/forge_agent/
 ├── storage.py          # Async SQLite persistence with fork/rewind tree
 ├── runtime.py          # Streaming ReAct loop
 ├── cli.py              # Rich terminal client
-├── evals.py            # Benchmark runner and JSON/Markdown report generator
+├── evals.py            # Benchmark runner, hidden grading, repeats & A/B reports
+├── harbor_agent.py     # Harbor external BaseAgent adapter for Terminal-Bench 2.0
 ├── server.py           # FastAPI SSE server and web console host
 ├── web/
 │   └── index.html      # Zero-build browser console (SSE + Diff approval UI)
@@ -141,5 +159,6 @@ src/forge_agent/
     ├── registry.py     # Schema export, validation, execution wrapper
     └── workspace.py    # Sandboxed workspace tools
 eval/
-└── tasks.jsonl         # Built-in JSONL benchmark task suite
+├── tasks.jsonl         # Built-in 6-task regression suite
+└── hard_tasks.jsonl    # Hard suite with hidden grading tests & oracle patches
 ```

@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     api_key: SecretStr = Field(default=SecretStr(""))
     base_url: str = Field(default="https://api.deepseek.com/v1")
     model: str = Field(default="deepseek-chat")
+    reasoning_effort: Literal["", "none", "minimal", "low", "medium", "high", "xhigh", "max"] = ""
 
     workspace_root: str = Field(default="")
     db_path: str = Field(default=".forge_data/forge.db")

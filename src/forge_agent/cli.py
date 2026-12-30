@@ -165,6 +165,7 @@ async def _run_repl(args: argparse.Namespace) -> None:
         workspace_root=workspace,
         max_steps=settings.max_steps,
         tool_timeout_seconds=settings.tool_timeout_seconds,
+        reasoning_effort=settings.reasoning_effort or None,
         context_manager=context_manager,
         memory_store=memory_store,
         instructions_loader=instructions_loader,

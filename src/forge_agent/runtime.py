@@ -12,7 +12,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal
 
-from openai import AsyncOpenAI
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    AsyncOpenAI,
+    InternalServerError,
+    RateLimitError,
+)
 
 from .context import ContextManager
 from .events import (
@@ -105,6 +111,14 @@ async def _default_deny_approval(req: ApprovalRequestEvent) -> ApprovalDecision:
     return ApprovalDecision(approved=False, feedback="No approval handler configured.")
 
 
+_TRANSIENT_LLM_ERRORS = (
+    APIConnectionError,
+    APITimeoutError,
+    RateLimitError,
+    InternalServerError,
+)
+
+
 class AgentRuntime:
     def __init__(
         self,
@@ -116,6 +130,9 @@ class AgentRuntime:
         workspace_root: Path,
         max_steps: int = 12,
         tool_timeout_seconds: float = 20.0,
+        max_stream_retries: int = 2,
+        retry_backoff_seconds: float = 1.0,
+        reasoning_effort: str | None = None,
         context_manager: ContextManager | None = None,
         memory_store: MemoryStore | None = None,
         instructions_loader: WorkspaceInstructionsLoader | None = None,
@@ -128,6 +145,9 @@ class AgentRuntime:
         self.workspace_root = workspace_root.resolve()
         self.max_steps = max_steps
         self.tool_timeout_seconds = tool_timeout_seconds
+        self.max_stream_retries = max_stream_retries
+        self.retry_backoff_seconds = retry_backoff_seconds
+        self.reasoning_effort = (reasoning_effort or "").strip() or None
         self.context_manager = context_manager or ContextManager(self.workspace_root)
         self.memory_store = memory_store
         self.instructions_loader = instructions_loader
@@ -264,45 +284,76 @@ class AgentRuntime:
             step_prompt_tokens = 0
             step_completion_tokens = 0
 
-            try:
-                stream = await self.client.chat.completions.create(
-                    model=self.model,
-                    messages=request_messages,  # type: ignore[arg-type]
-                    tools=tool_schemas if tool_schemas else None,  # type: ignore[arg-type]
-                    tool_choice=tool_choice if tool_schemas else None,  # type: ignore[arg-type]
-                    stream=True,
-                    stream_options={"include_usage": True},
-                )
-                async for chunk in stream:
-                    if getattr(chunk, "usage", None) is not None:
-                        step_prompt_tokens = chunk.usage.prompt_tokens or 0
-                        step_completion_tokens = chunk.usage.completion_tokens or 0
+            for attempt in range(self.max_stream_retries + 1):
+                content_parts = []
+                tool_buffers = {}
+                step_prompt_tokens = 0
+                step_completion_tokens = 0
+                try:
+                    create_kwargs: dict[str, Any] = {
+                        "model": self.model,
+                        "messages": request_messages,
+                        "tools": tool_schemas if tool_schemas else None,
+                        "tool_choice": tool_choice if tool_schemas else None,
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
+                    }
+                    if self.reasoning_effort:
+                        create_kwargs["reasoning_effort"] = self.reasoning_effort
+                    stream = await self.client.chat.completions.create(**create_kwargs)
+                    async for chunk in stream:
+                        if getattr(chunk, "usage", None) is not None:
+                            step_prompt_tokens = chunk.usage.prompt_tokens or 0
+                            step_completion_tokens = chunk.usage.completion_tokens or 0
 
-                    if not chunk.choices:
+                        if not chunk.choices:
+                            continue
+                        delta = chunk.choices[0].delta
+
+                        if getattr(delta, "content", None):
+                            content_parts.append(delta.content)
+                            yield TextDeltaEvent(delta=delta.content)
+
+                        if getattr(delta, "tool_calls", None):
+                            for tc_delta in delta.tool_calls:
+                                buf = tool_buffers.setdefault(tc_delta.index, _StreamToolCallBuffer())
+                                if tc_delta.id:
+                                    buf.call_id = tc_delta.id
+                                if tc_delta.function:
+                                    if tc_delta.function.name:
+                                        buf.name += tc_delta.function.name
+                                    if tc_delta.function.arguments:
+                                        buf.arg_chunks.append(tc_delta.function.arguments)
+                    break
+                except asyncio.CancelledError:
+                    logger.info("session=%s cancelled at step=%d", session_id, step)
+                    raise
+                except _TRANSIENT_LLM_ERRORS as exc:
+                    if attempt < self.max_stream_retries:
+                        delay = self.retry_backoff_seconds * (2**attempt)
+                        logger.warning(
+                            "transient LLM stream error at step=%d (attempt %d/%d): %s; retrying in %.2fs",
+                            step,
+                            attempt + 1,
+                            self.max_stream_retries + 1,
+                            exc,
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
                         continue
-                    delta = chunk.choices[0].delta
-
-                    if getattr(delta, "content", None):
-                        content_parts.append(delta.content)
-                        yield TextDeltaEvent(delta=delta.content)
-
-                    if getattr(delta, "tool_calls", None):
-                        for tc_delta in delta.tool_calls:
-                            buf = tool_buffers.setdefault(tc_delta.index, _StreamToolCallBuffer())
-                            if tc_delta.id:
-                                buf.call_id = tc_delta.id
-                            if tc_delta.function:
-                                if tc_delta.function.name:
-                                    buf.name += tc_delta.function.name
-                                if tc_delta.function.arguments:
-                                    buf.arg_chunks.append(tc_delta.function.arguments)
-            except asyncio.CancelledError:
-                logger.info("session=%s cancelled at step=%d", session_id, step)
-                raise
-            except Exception as exc:
-                logger.error("LLM request failed at step=%d: %s", step, exc, exc_info=True)
-                yield ErrorEvent(message=f"LLM request failed ({type(exc).__name__}): {exc}")
-                return
+                    logger.error(
+                        "LLM request failed at step=%d after %d attempts: %s",
+                        step,
+                        attempt + 1,
+                        exc,
+                        exc_info=True,
+                    )
+                    yield ErrorEvent(message=f"LLM request failed ({type(exc).__name__}): {exc}")
+                    return
+                except Exception as exc:
+                    logger.error("LLM request failed at step=%d: %s", step, exc, exc_info=True)
+                    yield ErrorEvent(message=f"LLM request failed ({type(exc).__name__}): {exc}")
+                    return
 
             total_prompt_tokens += step_prompt_tokens
             total_completion_tokens += step_completion_tokens

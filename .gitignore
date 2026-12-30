@@ -16,3 +16,5 @@ build/
 *.db-shm
 logs/
 eval/reports/
+eval/harbor_jobs/
+jobs/

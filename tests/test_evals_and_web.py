@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, AsyncIterator
 
 import httpx
 import pytest
@@ -13,7 +16,9 @@ from forge_agent.evals import (
     render_markdown_report,
     run_eval_suite,
     save_eval_report,
+    verify_suite_environment,
 )
+from forge_agent.harbor_agent import ForgeHarborAgent
 from forge_agent.server import app, lifespan
 
 
@@ -132,3 +137,170 @@ async def test_web_console_and_server_endpoints_with_lifespan(
             cp_res = await client.get(f"/api/v1/sessions/{sid}/checkpoints")
             assert cp_res.status_code == 200
             assert cp_res.json() == []
+
+
+async def test_hard_suite_verify_env_and_eval_repeats() -> None:
+    hard_tasks_path = default_tasks_path().parent / "hard_tasks.jsonl"
+    assert hard_tasks_path.exists()
+
+    checks = await verify_suite_environment(hard_tasks_path)
+    assert len(checks) == 4
+    for item in checks:
+        assert item["unmodified_fails"] is True, item
+        assert item["oracle_passes"] is True, item
+        assert item["ok"] is True, item
+
+    progress_events: list[tuple[int, int, str]] = []
+    report = await run_eval_suite(
+        default_tasks_path(),
+        runner_mode="mock",
+        task_filter={"bugfix_discount_boundary", "plan_mode_readonly_guard"},
+        repeats=2,
+        on_progress=lambda d, t, r: progress_events.append((d, t, r.task_id)),
+    )
+    assert report.repeats == 2
+    assert report.total_tasks == 2
+    assert report.total_attempts == 4
+    assert report.passed_attempts == 4
+    assert report.tasks_passing_all == 2
+    assert report.pass_rate == 100.0
+    assert len(report.manifest_sha256) == 64
+    assert len(progress_events) == 4
+
+    md = render_markdown_report(report)
+    assert "Pass^2 (All Rounds)" in md
+    assert "Manifest SHA-256" in md
+
+
+async def test_harbor_agent_container_tools_context_and_trace(tmp_path: Path) -> None:
+    class _FakeHarborEnv:
+        def __init__(self) -> None:
+            self.commands: list[str] = []
+            self.files: dict[str, str] = {"/app/demo.txt": "line1\nhello\n"}
+
+        async def exec(
+            self,
+            command: str,
+            cwd: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int | None = None,
+            user: str | int | None = None,
+        ) -> Any:
+            self.commands.append(command)
+            if command == "pwd":
+                return SimpleNamespace(stdout="/app\n", stderr="", return_code=0)
+            if "awk -v s=" in command:
+                return SimpleNamespace(
+                    stdout="   1 | line1\n   2 | hello\n__TOTAL_LINES__:2\n",
+                    stderr="",
+                    return_code=0,
+                )
+            if "grep " in command:
+                return SimpleNamespace(stdout="/app/demo.txt:2:hello\n", stderr="", return_code=0)
+            if "base64 -d >" in command:
+                return SimpleNamespace(stdout="", stderr="", return_code=0)
+            if "python3 -c" in command:
+                # Decode payload to verify valid base64 JSON edit request.
+                b64_token = command.rsplit(" ", 1)[-1].strip("'\"")
+                payload = json.loads(base64.b64decode(b64_token).decode("utf-8"))
+                assert payload["path"] == "/app/demo.txt"
+                return SimpleNamespace(stdout="[UPDATED] /app/demo.txt (2 lines)\n", stderr="", return_code=0)
+            return SimpleNamespace(stdout="ok\n", stderr="", return_code=0)
+
+    def _mk_chunk(content: str | None = None, tc: list[Any] | None = None, usage: tuple[int, int] | None = None) -> Any:
+        delta = SimpleNamespace(content=content, tool_calls=tc)
+        choices = [SimpleNamespace(delta=delta)] if (content is not None or tc is not None) else []
+        usage_obj = SimpleNamespace(prompt_tokens=usage[0], completion_tokens=usage[1]) if usage else None
+        return SimpleNamespace(choices=choices, usage=usage_obj)
+
+    def _mk_tc(idx: int, cid: str, name: str, args: dict[str, Any]) -> Any:
+        return SimpleNamespace(
+            index=idx,
+            id=cid,
+            function=SimpleNamespace(name=name, arguments=json.dumps(args)),
+        )
+
+    class _FakeLLM:
+        def __init__(self) -> None:
+            self.turn = 0
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        async def _create(self, **kwargs: Any) -> AsyncIterator[Any]:
+            self.turn += 1
+            t = self.turn
+            if t == 1:
+                chunks = [
+                    _mk_chunk(
+                        tc=[
+                            _mk_tc(0, "c1", "read_file", {"path": "/app/demo.txt"}),
+                            _mk_tc(1, "c2", "grep_search", {"pattern": "hello", "path": "/app"}),
+                        ]
+                    ),
+                    _mk_chunk(usage=(100, 20)),
+                ]
+            elif t == 2:
+                chunks = [
+                    _mk_chunk(
+                        tc=[
+                            _mk_tc(
+                                0,
+                                "c3",
+                                "edit_file",
+                                {"path": "/app/demo.txt", "old_text": "hello", "new_text": "world"},
+                            )
+                        ]
+                    ),
+                    _mk_chunk(usage=(150, 25)),
+                ]
+            elif t == 3:
+                chunks = [
+                    _mk_chunk(
+                        tc=[_mk_tc(0, "c4", "run_command", {"command": "echo done"})]
+                    ),
+                    _mk_chunk(usage=(180, 15)),
+                ]
+            else:
+                chunks = [
+                    _mk_chunk(content="Updated /app/demo.txt inside container."),
+                    _mk_chunk(usage=(200, 12)),
+                ]
+
+            async def _gen() -> AsyncIterator[Any]:
+                for c in chunks:
+                    yield c
+
+            return _gen()
+
+    env = _FakeHarborEnv()
+    ctx = SimpleNamespace(n_input_tokens=None, n_output_tokens=None, metadata=None)
+    logs_dir = tmp_path / "harbor_logs"
+
+    agent = ForgeHarborAgent(
+        logs_dir=logs_dir,
+        model_name="openai/mock-harbor-model",
+        max_steps=6,
+        client_factory=_FakeLLM,
+    )
+    assert agent.name() == "forge-agent"
+    assert agent.version() == "0.1.0"
+
+    await agent.setup(env)
+    await agent.run("Update /app/demo.txt inside container.", env, ctx)
+
+    assert ctx.n_input_tokens == 630
+    assert ctx.n_output_tokens == 72
+    assert ctx.metadata["agent"] == "forge-agent"
+    assert ctx.metadata["model"] == "mock-harbor-model"
+    assert ctx.metadata["tool_calls"] == 4
+    assert ctx.metadata["steps"] == 4
+
+    trace_path = logs_dir / "forge-trace.jsonl"
+    assert trace_path.exists()
+    events = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines()]
+    event_types = [e["event"] for e in events]
+    assert "trial_start" in event_types
+    assert "tool_start" in event_types
+    assert "tool_end" in event_types
+    assert "done" in event_types
+    assert "trial_end" in event_types
+

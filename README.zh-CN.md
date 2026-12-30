@@ -96,17 +96,34 @@ uv run forge-server
 
 ## 量化评测
 
-支持离线 `mock` 回归跑分与基于 `.env` 真实模型的 `live` 基准评测：
+### 本地基准题库（`eval/tasks.jsonl` 与隐藏测试难题集 `eval/hard_tasks.jsonl`）
+
+支持环境验真（`--verify-env`）、离线 `mock` 回归以及带多轮稳定性统计（`--repeat N`）的真实模型评测：
 
 ```bash
-# 离线回归评测（无需 API Key）
-uv run forge-eval --mode mock
+# 校验隐藏测试环境：未修改必失败、参考补丁必通过
+uv run python -m forge_agent.evals --tasks eval/hard_tasks.jsonl --verify-env
 
-# 使用 .env 中配置的模型执行真实评测
-uv run forge-eval --mode live
+# 离线回归评测（无需 API Key）
+uv run python -m forge_agent.evals --mode mock
+
+# 运行高难度隐藏测试集（每题重复 3 轮测 Pass^3 稳定性）
+uv run python -m forge_agent.evals --tasks eval/hard_tasks.jsonl --mode live --repeat 3
 
 # 与历史基线报告做 A/B 对比
-uv run forge-eval --mode live --compare eval/reports/<baseline>.json
+uv run python -m forge_agent.evals --tasks eval/hard_tasks.jsonl --mode live --repeat 3 --compare eval/reports/<baseline>.json
+```
+
+### 接入 Harbor 官方框架跑 Terminal-Bench 2.0（需 Docker Desktop）
+
+`forge_agent.harbor_agent:ForgeHarborAgent` 实现了 Harbor 官方外部 `BaseAgent` 接口（所有工具经 `environment.exec` 在隔离 Docker 容器内执行，关闭记忆/技能保持纯净基线，并导出 `forge-trace.jsonl` 轨迹）：
+
+```powershell
+# 在独立 uv tool 环境中安装 harbor 并挂载当前项目（不污染主依赖）
+uv tool install harbor --python 3.12 --with-editable .
+
+# 在本机 Docker Desktop 中运行 Terminal-Bench 2.0 官方公开题
+harbor run -d terminal-bench@2.0 -t <task-name> -a forge_agent.harbor_agent:ForgeHarborAgent -m openai/<your-model> --ak env_file="$PWD\.env"
 ```
 
 ## 测试
@@ -132,7 +149,8 @@ src/forge_agent/
 ├── storage.py          # 异步 SQLite 持久化与分支消息树
 ├── runtime.py          # 流式 ReAct 循环
 ├── cli.py              # Rich 终端客户端
-├── evals.py            # 基准评测引擎与 JSON/Markdown 报表生成
+├── evals.py            # 基准评测引擎、隐藏评分、多轮重复与 A/B 报表
+├── harbor_agent.py     # Harbor 外部 BaseAgent 适配器（对接 Terminal-Bench 2.0）
 ├── server.py           # FastAPI SSE 服务与 Web 控制台托管
 ├── web/
 │   └── index.html      # 零构建浏览器控制台（SSE 流与 Diff 审批界面）
@@ -141,5 +159,6 @@ src/forge_agent/
     ├── registry.py     # Schema 导出、参数校验与执行封装
     └── workspace.py    # 工作区受限工具集
 eval/
-└── tasks.jsonl         # 内置 JSONL 基准评测任务集
+├── tasks.jsonl         # 内置 6 题回归评测集
+└── hard_tasks.jsonl    # 含隐藏测试与参考补丁的高难度压测集
 ```
