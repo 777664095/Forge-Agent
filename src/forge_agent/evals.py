@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Callable, Literal
 
+import httpx
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
@@ -527,6 +528,8 @@ async def run_single_task(
     tool_timeout_seconds: float = 20.0,
     attempt: int = 1,
     reasoning_effort: str | None = None,
+    trust_env: bool = True,
+    llm_timeout_seconds: float = 180.0,
 ) -> EvalTaskResult:
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix=f"forge_eval_{task.id}_") as tmp_dir:
@@ -542,7 +545,15 @@ async def run_single_task(
         client: Any = (
             _BenchmarkMockClient(task.id)
             if runner_mode == "mock"
-            else AsyncOpenAI(api_key=api_key, base_url=base_url)
+            else AsyncOpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                timeout=llm_timeout_seconds,
+                http_client=httpx.AsyncClient(
+                    trust_env=trust_env,
+                    timeout=llm_timeout_seconds,
+                ),
+            )
         )
 
         try:
@@ -779,6 +790,8 @@ async def run_eval_suite(
     task_filter: set[str] | None = None,
     repeats: int = 1,
     reasoning_effort: str | None = None,
+    trust_env: bool = True,
+    llm_timeout_seconds: float = 180.0,
     on_progress: Callable[[int, int, EvalTaskResult], None] | None = None,
 ) -> EvalReport:
     sbx_cfg = sandbox_config or SandboxConfig()
@@ -806,6 +819,8 @@ async def run_eval_suite(
                 sandbox_config=sbx_cfg,
                 attempt=attempt,
                 reasoning_effort=reasoning_effort,
+                trust_env=trust_env,
+                llm_timeout_seconds=llm_timeout_seconds,
             )
             results.append(res)
             completed_runs += 1
@@ -1106,6 +1121,8 @@ def main() -> None:
             task_filter=task_filter,
             repeats=args.repeat,
             reasoning_effort=effective_effort,
+            trust_env=settings.trust_env,
+            llm_timeout_seconds=settings.llm_timeout_seconds,
             on_progress=_print_progress,
         )
     )

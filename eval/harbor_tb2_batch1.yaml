@@ -1,0 +1,31 @@
+jobs_dir: eval/harbor_jobs
+job_name: tb2_batch1_10x3
+n_samples: 3
+n_concurrent_trials: 2
+retry:
+  max_retries: 0
+environment:
+  type: docker
+  delete: true
+agents:
+  - import_path: forge_agent.harbor_agent:ForgeHarborAgent
+    model_name: openai/gpt-6.1-sol
+    kwargs:
+      env_file: .env
+      reasoning_effort: high
+      trust_env: false
+      llm_timeout_seconds: 180
+datasets:
+  - name: terminal-bench
+    version: "2.0"
+    task_names:
+      - log-summary-date-ranges
+      - multi-source-data-merger
+      - regex-log
+      - large-scale-text-editing
+      - sqlite-db-truncate
+      - db-wal-recovery
+      - git-leak-recovery
+      - sanitize-git-repo
+      - cancel-async-tasks
+      - constraints-scheduling

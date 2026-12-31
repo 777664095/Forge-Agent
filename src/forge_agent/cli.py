@@ -135,7 +135,7 @@ async def _run_repl(args: argparse.Namespace) -> None:
     mcp_manager = MCPClientManager(workspace)
     await mcp_manager.load_from_config(settings.resolved_mcp_config_path(workspace), registry)
 
-    client = AsyncOpenAI(api_key=api_key, base_url=settings.base_url)
+    client = settings.build_openai_client(api_key_override=api_key)
     coordinator = SubAgentCoordinator(
         client=client,
         model=model,

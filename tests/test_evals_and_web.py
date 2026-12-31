@@ -9,6 +9,7 @@ from typing import Any, AsyncIterator
 import httpx
 import pytest
 
+from forge_agent.config import Settings
 from forge_agent.evals import (
     EvalReport,
     default_tasks_path,
@@ -18,7 +19,12 @@ from forge_agent.evals import (
     save_eval_report,
     verify_suite_environment,
 )
-from forge_agent.harbor_agent import ForgeHarborAgent, register_harbor_container_tools
+from forge_agent.harbor_agent import (
+    ForgeHarborAgent,
+    register_harbor_container_tools,
+    render_harbor_summary_markdown,
+    summarize_harbor_jobs,
+)
 from forge_agent.server import app, lifespan
 from forge_agent.tools import ToolRegistry
 
@@ -337,4 +343,87 @@ async def test_harbor_agent_container_tools_context_and_trace(tmp_path: Path) ->
     )
     assert st_esc == "success"
     assert "[ACCESS_DENIED]" in out_esc
+
+
+async def test_settings_build_openai_client_and_harbor_summarizer(tmp_path: Path) -> None:
+    cfg = Settings(
+        api_key="sk-test",  # type: ignore[arg-type]
+        base_url="https://relay.example.com/v1",
+        trust_env=False,
+        llm_timeout_seconds=120.0,
+    )
+    client = cfg.build_openai_client()
+    try:
+        assert client._client._trust_env is False
+        assert client.timeout == 120.0
+    finally:
+        await client.close()
+
+    # Build two fake Harbor job directories with 1 pass, 1 normal fail, and 1 verifier 502 anomaly.
+    job1 = tmp_path / "job1"
+    t1 = job1 / "task-a__1"
+    t1.mkdir(parents=True)
+    (t1 / "result.json").write_text(
+        json.dumps(
+            {
+                "task_name": "task-a",
+                "verifier_result": {"rewards": {"reward": 1.0}},
+                "agent_result": {
+                    "n_input_tokens": 1000,
+                    "n_output_tokens": 100,
+                    "metadata": {
+                        "model": "gpt-6.1-sol",
+                        "reasoning_effort": "high",
+                        "steps": 4,
+                        "tool_calls": 4,
+                        "tool_errors": 0,
+                        "duration_ms": 10000,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    t2 = job1 / "task-a__2"
+    (t2 / "verifier").mkdir(parents=True)
+    (t2 / "result.json").write_text(
+        json.dumps(
+            {
+                "task_name": "task-a",
+                "verifier_result": {"rewards": {"reward": 0.0}},
+                "agent_result": {
+                    "n_input_tokens": 1200,
+                    "n_output_tokens": 150,
+                    "metadata": {
+                        "model": "gpt-6.1-sol",
+                        "reasoning_effort": "high",
+                        "steps": 5,
+                        "tool_calls": 5,
+                        "tool_errors": 0,
+                        "duration_ms": 12000,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (t2 / "verifier" / "test-stdout.txt").write_text(
+        "E: 502 Bad Gateway\n/tests/test.sh: curl: command not found\n",
+        encoding="utf-8",
+    )
+
+    summary = summarize_harbor_jobs([job1])
+    assert summary["total_tasks"] == 1
+    assert summary["total_attempts"] == 2
+    assert summary["passed_attempts"] == 1
+    assert summary["attempt_pass_rate"] == 50.0
+    assert summary["tasks_passing_all"] == 0
+    assert summary["tasks_passing_any"] == 1
+    assert len(summary["verifier_infra_anomalies"]) == 1
+
+    md = render_harbor_summary_markdown(summary)
+    assert "Attempt Pass Rate" in md
+    assert "verifier infra error" in md
+
 

@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import json
 import logging
 import os
 import shlex
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
 
+import httpx
 from openai import AsyncOpenAI
 from pydantic import Field
 
@@ -244,6 +247,8 @@ class ForgeHarborAgent(_HarborBaseAgent):
         context_token_budget: int = 64000,
         reasoning_effort: str | None = None,
         effort: str | None = None,
+        trust_env: bool | str | None = None,
+        llm_timeout_seconds: float | None = None,
         env_file: str | None = None,
         client_factory: Any = None,
         **kwargs: Any,
@@ -254,6 +259,13 @@ class ForgeHarborAgent(_HarborBaseAgent):
         self.max_output_chars = int(max_output_chars)
         self.context_token_budget = int(context_token_budget)
         self.reasoning_effort = (reasoning_effort or effort or "").strip() or None
+        if isinstance(trust_env, str):
+            self.trust_env_override: bool | None = trust_env.strip().lower() not in {"0", "false", "no"}
+        else:
+            self.trust_env_override = trust_env
+        self.llm_timeout_override = (
+            float(llm_timeout_seconds) if llm_timeout_seconds is not None else None
+        )
         self.env_file = env_file
         self._client_factory = client_factory
         self._container_cwd = "/app"
@@ -265,7 +277,7 @@ class ForgeHarborAgent(_HarborBaseAgent):
     def version(self) -> str | None:
         return "0.1.0"
 
-    def _resolve_model_connection(self) -> tuple[str, str, str, str | None]:
+    def _resolve_model_connection(self) -> tuple[str, str, str, str | None, bool, float]:
         if self.env_file:
             settings = Settings(_env_file=self.env_file)  # type: ignore[call-arg]
         else:
@@ -284,13 +296,28 @@ class ForgeHarborAgent(_HarborBaseAgent):
                 chosen_model = raw_name
 
         resolved_effort = self.reasoning_effort or settings.reasoning_effort or None
+        resolved_trust_env = (
+            self.trust_env_override if self.trust_env_override is not None else settings.trust_env
+        )
+        resolved_llm_timeout = (
+            self.llm_timeout_override
+            if self.llm_timeout_override is not None
+            else settings.llm_timeout_seconds
+        )
 
         if not api_key and self._client_factory is None:
             raise ValueError(
                 "Missing FORGE_API_KEY (or OPENAI_API_KEY) for ForgeHarborAgent. "
                 "Configure .env or pass --ak env_file=/path/to/.env."
             )
-        return api_key, base_url, chosen_model, resolved_effort
+        return (
+            api_key,
+            base_url,
+            chosen_model,
+            resolved_effort,
+            resolved_trust_env,
+            resolved_llm_timeout,
+        )
 
     async def setup(self, environment: Any) -> None:
         res = await environment.exec(command="pwd", timeout_sec=15)
@@ -310,14 +337,29 @@ class ForgeHarborAgent(_HarborBaseAgent):
         state_dir.mkdir(parents=True, exist_ok=True)
         trace_path = self.logs_dir / "forge-trace.jsonl"
 
-        api_key, base_url, resolved_model, resolved_effort = self._resolve_model_connection()
+        (
+            api_key,
+            base_url,
+            resolved_model,
+            resolved_effort,
+            resolved_trust_env,
+            resolved_llm_timeout,
+        ) = self._resolve_model_connection()
         storage = SQLiteStorage(state_dir / "trial.db")
         await storage.initialize()
 
         client: Any = (
             self._client_factory()
             if self._client_factory is not None
-            else AsyncOpenAI(api_key=api_key, base_url=base_url)
+            else AsyncOpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                timeout=resolved_llm_timeout,
+                http_client=httpx.AsyncClient(
+                    trust_env=resolved_trust_env,
+                    timeout=resolved_llm_timeout,
+                ),
+            )
         )
 
         trace_records: list[dict[str, Any]] = [
@@ -488,3 +530,183 @@ class ForgeHarborAgent(_HarborBaseAgent):
             if isinstance(client, AsyncOpenAI):
                 await client.close()
             await storage.close()
+
+
+_VERIFIER_INFRA_SIGNATURES = (
+    "502  Bad Gateway",
+    "502 Bad Gateway",
+    "curl: command not found",
+    "uvx: command not found",
+    "Unable to fetch some archives",
+    "Temporary failure resolving",
+)
+
+
+def summarize_harbor_jobs(job_dirs: list[Path]) -> dict[str, Any]:
+    """Aggregate one or more Harbor job directories into a unified multi-round report."""
+    by_task: dict[str, list[dict[str, Any]]] = {}
+    total_input = 0
+    total_output = 0
+    models_seen: set[str] = set()
+    efforts_seen: set[str] = set()
+    infra_anomalies: list[str] = []
+
+    for job_dir in job_dirs:
+        if not job_dir.is_dir():
+            raise FileNotFoundError(f"Harbor job directory not found: {job_dir}")
+        for trial_dir in sorted(job_dir.iterdir()):
+            res_file = trial_dir / "result.json"
+            if not res_file.is_file():
+                continue
+            data = json.loads(res_file.read_text(encoding="utf-8"))
+            task_name = str(data.get("task_name") or trial_dir.name)
+            verifier_res = data.get("verifier_result") or {}
+            rewards = verifier_res.get("rewards") or {}
+            reward = float(rewards.get("reward", 0.0) or 0.0)
+            passed = reward >= 1.0
+
+            agent_res = data.get("agent_result") or {}
+            meta = agent_res.get("metadata") or {}
+            n_in = int(agent_res.get("n_input_tokens") or 0)
+            n_out = int(agent_res.get("n_output_tokens") or 0)
+            total_input += n_in
+            total_output += n_out
+            if meta.get("model"):
+                models_seen.add(str(meta["model"]))
+            if meta.get("reasoning_effort"):
+                efforts_seen.add(str(meta["reasoning_effort"]))
+
+            infra_error = False
+            verifier_stdout = trial_dir / "verifier" / "test-stdout.txt"
+            if not passed and verifier_stdout.is_file():
+                vtxt = verifier_stdout.read_text(encoding="utf-8", errors="replace")
+                if any(sig in vtxt for sig in _VERIFIER_INFRA_SIGNATURES):
+                    infra_error = True
+                    infra_anomalies.append(f"{job_dir.name}/{trial_dir.name}")
+
+            by_task.setdefault(task_name, []).append(
+                {
+                    "job_dir": job_dir.name,
+                    "trial_name": trial_dir.name,
+                    "passed": passed,
+                    "reward": reward,
+                    "steps": int(meta.get("steps") or 0),
+                    "tool_calls": int(meta.get("tool_calls") or 0),
+                    "tool_errors": int(meta.get("tool_errors") or 0),
+                    "duration_ms": int(meta.get("duration_ms") or 0),
+                    "input_tokens": n_in,
+                    "output_tokens": n_out,
+                    "infra_error": infra_error,
+                    "error": meta.get("error"),
+                }
+            )
+
+    all_attempts = [item for group in by_task.values() for item in group]
+    total_attempts = len(all_attempts)
+    passed_attempts = sum(1 for item in all_attempts if item["passed"])
+    tasks_passing_all = sum(
+        1 for group in by_task.values() if group and all(item["passed"] for item in group)
+    )
+    tasks_passing_any = sum(
+        1 for group in by_task.values() if any(item["passed"] for item in group)
+    )
+
+    return {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "job_dirs": [str(d) for d in job_dirs],
+        "models": sorted(models_seen),
+        "reasoning_efforts": sorted(efforts_seen),
+        "total_tasks": len(by_task),
+        "total_attempts": total_attempts,
+        "passed_attempts": passed_attempts,
+        "attempt_pass_rate": (
+            round(passed_attempts / total_attempts * 100.0, 2) if total_attempts else 0.0
+        ),
+        "tasks_passing_all": tasks_passing_all,
+        "tasks_passing_any": tasks_passing_any,
+        "total_input_tokens": total_input,
+        "total_output_tokens": total_output,
+        "total_tokens": total_input + total_output,
+        "avg_steps": (
+            round(sum(a["steps"] for a in all_attempts) / total_attempts, 2)
+            if total_attempts
+            else 0.0
+        ),
+        "avg_duration_ms": (
+            round(sum(a["duration_ms"] for a in all_attempts) / total_attempts, 1)
+            if total_attempts
+            else 0.0
+        ),
+        "verifier_infra_anomalies": infra_anomalies,
+        "tasks": by_task,
+    }
+
+
+def render_harbor_summary_markdown(summary: dict[str, Any]) -> str:
+    lines = [
+        "# Forge Agent — Harbor Terminal-Bench 2.0 Summary",
+        "",
+        f"- **Generated (UTC)**: `{summary['generated_at_utc']}`",
+        f"- **Models**: `{', '.join(summary['models']) or 'unknown'}`",
+        f"- **Reasoning Effort**: `{', '.join(summary['reasoning_efforts']) or 'default'}`",
+        f"- **Total Tasks**: `{summary['total_tasks']}`",
+        f"- **Total Attempts**: `{summary['total_attempts']}`",
+        "",
+        "## Aggregate Metrics",
+        "",
+        "| Metric | Value |",
+        "| :--- | :--- |",
+        f"| Attempt Pass Rate | **{summary['attempt_pass_rate']:.2f}%** ({summary['passed_attempts']}/{summary['total_attempts']}) |",
+        f"| Tasks Passing All Rounds | **{summary['tasks_passing_all']}/{summary['total_tasks']}** |",
+        f"| Tasks Passing >= 1 Round | **{summary['tasks_passing_any']}/{summary['total_tasks']}** |",
+        f"| Avg Steps | {summary['avg_steps']:.2f} |",
+        f"| Avg Duration | {summary['avg_duration_ms'] / 1000:.1f} s |",
+        f"| Total Tokens | {summary['total_tokens']} (in={summary['total_input_tokens']}, out={summary['total_output_tokens']}) |",
+        f"| Verifier Infra Anomalies | {len(summary['verifier_infra_anomalies'])} |",
+        "",
+        "## Per-Task Breakdown",
+        "",
+        "| Task | Passed / Rounds | Avg Steps | Avg Duration | Notes |",
+        "| :--- | :---: | :---: | :---: | :--- |",
+    ]
+    for task_name in sorted(summary["tasks"].keys()):
+        group = summary["tasks"][task_name]
+        p_cnt = sum(1 for a in group if a["passed"])
+        avg_st = sum(a["steps"] for a in group) / len(group)
+        avg_s = sum(a["duration_ms"] for a in group) / len(group) / 1000.0
+        infra_cnt = sum(1 for a in group if a["infra_error"])
+        note = f"{infra_cnt} verifier infra error(s)" if infra_cnt else ("all pass" if p_cnt == len(group) else "")
+        lines.append(
+            f"| `{task_name}` | **{p_cnt}/{len(group)}** | {avg_st:.1f} | {avg_s:.1f} s | {note or '-'} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _cli_main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="python -m forge_agent.harbor_agent",
+        description="Aggregate Harbor benchmark job directories into JSON and Markdown summaries.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_sum = sub.add_parser("summarize", help="Summarize one or more Harbor job directories")
+    p_sum.add_argument("job_dirs", nargs="+", help="Paths to Harbor job directories")
+    p_sum.add_argument("--out", default="", help="Optional output prefix (writes <prefix>.json and <prefix>.md)")
+    args = parser.parse_args()
+
+    if args.cmd == "summarize":
+        summary = summarize_harbor_jobs([Path(p) for p in args.job_dirs])
+        md = render_harbor_summary_markdown(summary)
+        print(md)
+        if args.out:
+            prefix = Path(args.out)
+            prefix.parent.mkdir(parents=True, exist_ok=True)
+            json_p = prefix.with_suffix(".json")
+            md_p = prefix.with_suffix(".md")
+            json_p.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+            md_p.write_text(md, encoding="utf-8")
+            print(f"Saved: {json_p} | {md_p}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    _cli_main()

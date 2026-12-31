@@ -107,10 +107,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     mcp_manager = MCPClientManager(workspace)
     await mcp_manager.load_from_config(settings.resolved_mcp_config_path(workspace), registry)
 
-    client = AsyncOpenAI(
-        api_key=settings.api_key.get_secret_value() or "sk-placeholder",
-        base_url=settings.base_url,
-    )
+    client = settings.build_openai_client()
     coordinator = SubAgentCoordinator(
         client=client,
         model=settings.model,

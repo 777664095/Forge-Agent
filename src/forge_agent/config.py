@@ -6,6 +6,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+import httpx
+from openai import AsyncOpenAI
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -23,6 +25,8 @@ class Settings(BaseSettings):
     base_url: str = Field(default="https://api.deepseek.com/v1")
     model: str = Field(default="deepseek-chat")
     reasoning_effort: Literal["", "none", "minimal", "low", "medium", "high", "xhigh", "max"] = ""
+    trust_env: bool = Field(default=True)
+    llm_timeout_seconds: float = Field(default=180.0, gt=5.0, le=600.0)
 
     workspace_root: str = Field(default="")
     db_path: str = Field(default=".forge_data/forge.db")
@@ -59,6 +63,27 @@ class Settings(BaseSettings):
             base = workspace or self.resolved_workspace_root()
             candidate = (base / candidate).resolve()
         return candidate
+
+    def build_openai_client(
+        self,
+        *,
+        api_key_override: str | None = None,
+        base_url_override: str | None = None,
+    ) -> AsyncOpenAI:
+        api_key = api_key_override if api_key_override is not None else (
+            self.api_key.get_secret_value() or "sk-placeholder"
+        )
+        base_url = base_url_override or self.base_url
+        http_client = httpx.AsyncClient(
+            trust_env=self.trust_env,
+            timeout=self.llm_timeout_seconds,
+        )
+        return AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=self.llm_timeout_seconds,
+            http_client=http_client,
+        )
 
 
 @lru_cache(maxsize=1)
